@@ -1,0 +1,2 @@
+# Optional transport only; no model/embedding dependency and no base-Python install.
+mcp==2.3.0

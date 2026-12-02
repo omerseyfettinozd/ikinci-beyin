@@ -1,0 +1,45 @@
+# Secrets, never commit. assert_no_secret_staged in scripts/upgrade.sh refuses to commit
+# these paths, so anything it guards must also be ignored here, otherwise the very first
+# snapshot stages a secret and the upgrade dies before it starts.
+.claude/settings.local.json
+.env
+*.yedek
+*.yedek-*
+*.bak
+*.orig
+
+# Local runtime state
+.claude/hooks/.state/
+.claude/scripts/.state/*
+!.claude/scripts/.state/.gitkeep
+
+# OS / editor noise
+.DS_Store
+.obsidian/workspace*
+.obsidian/cache
+__pycache__/
+*.pyc
+
+# Advisory locks for shared notes and instruction edits (not content).
+*.md.lock
+.claude/hooks/session-start.*.lock
+.claude/scripts/*.py.lock
+
+# Advisory locks for the portable hybrid registry.
+.claude/config/*.lock
+
+# Any other advisory/delivery/session lock (runtime state, never content).
+*.lock
+
+# memory_maintain --compact-revisions zaman damgalı yedekleri (yerel)
+*.json.bak-*
+
+# Yakala ham kartları (pano içeriği taşıyabilir; yalnız işlenmiş özet notlara girer)
+📥 000-Inbox/Yakala/
+📦 900-Archive/Yakala/
+
+# veri-cek ham tur cevapları (başka uygulamanın kişisel beyanı; yalnız damıtılmış bilgi notlara girer)
+🔮 850-Companion/Veri-Cek/
+
+# Makine yedeği: yalnız gizli depodaki yedek/otomatik dalına gider (.makine/otomatik-yedek.sh)
+.makine/veri/

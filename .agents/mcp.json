@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "second-brain": {
+      "command": "__KASA__/.claude/scripts/.state/mcp-runtime/bin/python",
+      "args": [
+        "__KASA__/.claude/scripts/memory_mcp.py",
+        "--vault",
+        "__KASA__"
+      ]
+    }
+  }
+}

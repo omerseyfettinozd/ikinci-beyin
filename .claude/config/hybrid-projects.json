@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "projects": {
+    "second-brain": {
+      "aliases": [
+        "Second Brain",
+        "ikinci beyin",
+        "ikinci-beyin"
+      ],
+      "note_paths": [],
+      "context_note": null
+    }
+  }
+}
