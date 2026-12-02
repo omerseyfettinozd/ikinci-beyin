@@ -204,5 +204,211 @@ class HeadlessAgentTests(unittest.TestCase):
             self.assertEqual(hooks.pre_invocation({"conversationId": "c", "invocationNum": 0}), {})
 
 
+class AntigravityParityAndReceiptTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(hooks, "headless_agent", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pre_invocation_passes_workspace_project_or_default_pref_and_records_head(self):
+        env_git = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            vault = root / "vault"
+            (vault / ".claude" / "hooks").mkdir(parents=True)
+            (vault / ".claude" / "hooks" / "session-start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (vault / ".claude" / "config").mkdir(parents=True)
+            (vault / ".claude" / "config" / "hybrid-projects.json").write_text(
+                json.dumps({"version": 1, "projects": {"rowl-engine": {"aliases": ["rowl"], "note_paths": []}}}),
+                encoding="utf-8",
+            )
+            (vault / "🔮 850-Companion").mkdir()
+            (vault / "🔮 850-Companion" / "Scoped-Rules.md").write_text("## Rowl Engine\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True, env=env_git)
+            (vault / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(vault), "commit", "-qm", "init"], check=True, env=env_git)
+            head_sha = subprocess.run(
+                ["git", "-C", str(vault), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            state_dir = vault / ".claude" / "scripts" / ".state"
+            state_dir.mkdir(parents=True)
+            (state_dir / "preferences.json").write_text(
+                json.dumps({"mode": "normal", "default_project": "second-brain"}), encoding="utf-8"
+            )
+
+            captured_envs = []
+
+            def fake_runner(*args, **kwargs):
+                captured_envs.append((args[0], kwargs.get("env", {})))
+                return subprocess.CompletedProcess(
+                    args=args[0],
+                    returncode=0,
+                    stdout=json.dumps({"hookSpecificOutput": {"additionalContext": "ok"}}),
+                    stderr="",
+                )
+
+            with patch.object(hooks, "VAULT_ROOT", vault), patch.object(hooks, "STATE_DIR", state_dir):
+                with patch.dict(os.environ, {}, clear=True):
+                    # Workspace ipucu yoksa preferences.json default_project gelir
+                    res1 = hooks.pre_invocation({"conversationId": "conv-pref", "invocationNum": 0}, runner=fake_runner)
+                    self.assertIn("injectSteps", res1)
+                    self.assertEqual(captured_envs[-1][1].get("AI_PROJECT"), "second-brain")
+                    self.assertEqual(captured_envs[-1][1].get("CLAUDE_PROJECT_DIR"), str(vault))
+                    key1 = hooks._conversation_key("conv-pref")
+                    self.assertEqual((state_dir / f"session_start_head.{key1}").read_text(encoding="utf-8").strip(), head_sha)
+
+                    # Kayitli checkout workspace ipucu gelirse oncelikle o proje secilir
+                    checkout = root / "Rowl-Engine"
+                    checkout.mkdir()
+                    import project_registry
+                    project_registry.register("rowl-engine", checkout, vault=vault)
+                    res2 = hooks.pre_invocation(
+                        {"conversationId": "conv-ws", "invocationNum": 0, "workspacePath": str(checkout)},
+                        runner=fake_runner,
+                    )
+                    self.assertIn("injectSteps", res2)
+                    self.assertEqual(captured_envs[-1][1].get("AI_PROJECT"), "rowl-engine")
+
+                    # Manuel modda bos stdout hata loglamadan {} doner
+                    def empty_runner(*args, **kwargs):
+                        return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
+
+                    res3 = hooks.pre_invocation({"conversationId": "conv-manual", "invocationNum": 0}, runner=empty_runner)
+                    self.assertEqual(res3, {})
+
+    def test_sweep_stale_states_uses_3_days_for_json_and_sweeps_unlocked_locks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            import time as _time
+            now = _time.time()
+            old_ag = state / "antigravity-old.json"
+            old_start = state / "antigravity-start-old.json"
+            fresh_ag = state / "antigravity-fresh.json"
+            stale_lock = state / "abandoned.lock"
+            for p, age in ((old_ag, 4 * 86400), (old_start, 4 * 86400), (fresh_ag, 2 * 86400), (stale_lock, 7200)):
+                p.write_bytes(b"")
+                os.utime(p, (now - age, now - age))
+            with patch.object(hooks, "STATE_DIR", state):
+                hooks._sweep_stale_states(now=now)
+            self.assertFalse(old_ag.exists())
+            self.assertFalse(old_start.exists())
+            self.assertTrue(fresh_ag.exists())
+            self.assertFalse(stale_lock.exists())
+
+    def test_run_worker_records_receipt_and_handoff_warning_when_flush_succeeds(self):
+        import time as _time
+        env_git = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            vault = Path(folder)
+            state_dir = vault / ".claude" / "scripts" / ".state"
+            state_dir.mkdir(parents=True)
+            (vault / "300-Projects").mkdir()
+            subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True, env=env_git)
+            (vault / "base.txt").write_text("1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(vault), "commit", "-qm", "init"], check=True, env=env_git)
+
+            start_ts = _time.time() - 10
+            conv_id = "conv-receipt-1"
+            key = hooks._conversation_key(conv_id)
+            (state_dir / f"antigravity-start-{key}.json").write_text(json.dumps({"ts": start_ts}), encoding="utf-8")
+
+            # Proje notu degisti ama Last-Session yazilmadi -> makbuz + devir uyarisi
+            (vault / "300-Projects" / "Demo.md").write_text("# Demo\n", encoding="utf-8")
+            transcript = vault / "t.jsonl"
+            transcript.write_text("{}\n", encoding="utf-8")
+            turns = [("user", "Proje notunu guncelle"), ("assistant", "Guncelledim")]
+
+            def fake_flush(*args, **kwargs):
+                return subprocess.CompletedProcess(args=args[0], returncode=0, stdout=None, stderr=b"")
+
+            with patch.object(hooks, "VAULT_ROOT", vault), \
+                 patch.object(hooks, "STATE_DIR", state_dir), \
+                 patch.object(hooks.flush, "read_transcript", return_value=turns), \
+                 patch("subprocess.run", side_effect=fake_flush):
+                hooks._run_worker({"conversationId": conv_id, "transcriptPath": str(transcript)})
+
+            receipts = list((state_dir / "receipts").glob("*/*.json"))
+            self.assertEqual(len(receipts), 1)
+            warnings = list(state_dir.glob("needs_reflection.makbuz-*"))
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("Demo", warnings[0].read_text(encoding="utf-8"))
+
+    def test_record_receipt_advances_session_head_across_multi_turn_commits(self):
+        import time as _time
+        env_git = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            vault = Path(folder)
+            state_dir = vault / ".claude" / "scripts" / ".state"
+            state_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True, env=env_git)
+            (vault / "base.txt").write_text("1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(vault), "commit", "-qm", "init"], check=True, env=env_git)
+            head_0 = subprocess.run(
+                ["git", "-C", str(vault), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            conv_id = "conv-multiturn-1"
+            key = hooks._conversation_key(conv_id)
+            start_ts = _time.time() - 20
+            (state_dir / f"session_start_head.{key}").write_text(head_0 + "\n", encoding="utf-8")
+            (state_dir / f"antigravity-start-{key}.json").write_text(
+                json.dumps({"ts": start_ts, "head": head_0}), encoding="utf-8"
+            )
+
+            # 1. turda bir commit yapilir
+            (vault / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(vault), "commit", "-qm", "turn1-commit"], check=True, env=env_git)
+            head_1 = subprocess.run(
+                ["git", "-C", str(vault), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            now = _time.time()
+            t1 = now - 5.0
+            t2 = now + 2.0
+            with patch.object(hooks, "VAULT_ROOT", vault), \
+                 patch.object(hooks, "STATE_DIR", state_dir), \
+                 patch.object(hooks.time, "time", side_effect=[t1, t2]):
+                ts1 = hooks._record_receipt(conv_id, {})
+                self.assertEqual(ts1, t1)
+                self.assertEqual((state_dir / f"session_start_head.{key}").read_text(encoding="utf-8").strip(), head_1)
+                start_data = json.loads((state_dir / f"antigravity-start-{key}.json").read_text(encoding="utf-8"))
+                self.assertEqual(start_data["head"], head_1)
+
+                # 2. turda yeni dosya degisikligi (yeni commit yok) -> 1. tur commiti tekrar makbuza girmemeli
+                (vault / "b.txt").write_text("b\n", encoding="utf-8")
+                ts2 = hooks._record_receipt(conv_id, {"last_receipt_ts": ts1 + 0.01})
+                self.assertEqual(ts2, t2)
+
+            receipts = sorted((state_dir / "receipts").glob("*/*.json"))
+            self.assertEqual(len(receipts), 2)
+            r1 = json.loads(receipts[0].read_text(encoding="utf-8"))
+            r2 = json.loads(receipts[1].read_text(encoding="utf-8"))
+            self.assertEqual([c["mesaj"] for c in r1["commitler"]], ["turn1-commit"])
+            self.assertEqual(r2["commitler"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

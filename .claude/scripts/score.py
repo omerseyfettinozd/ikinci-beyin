@@ -27,7 +27,7 @@ from pathlib import Path
 
 import _redact
 from _verification import acceptance
-from _config import ARCHIVE_DIR_NAME
+from _config import ARCHIVE_DIR_NAME, SKIP_DIRS as _BASE_SKIP_DIRS
 
 VAULT = Path(__file__).resolve().parents[2]
 SCRIPTS = VAULT / ".claude" / "scripts"
@@ -37,8 +37,7 @@ PROJECTS = VAULT / "300-Projects"
 KNOWLEDGE = VAULT / "knowledge"
 COMMAND_CENTER = VAULT / "🎯 100-Command-Center"
 
-SKIP_DIRS = frozenset({".git", ".obsidian", ".claude", ".state", "__pycache__",
-                       "node_modules", ".venv", "venv", "Testing"})
+SKIP_DIRS = _BASE_SKIP_DIRS | {"Testing"}
 # Arsiv canli dokuman degildir ve **taranmaz**. Baglanti denetimi icin ayri
 # tutulur: arsive tasinan bir nota olan link, not tasindiktan sonra da
 # "gecerli" sayilir ve olumlu bir link olmaya devam eder. Bu, olcum icin
@@ -505,32 +504,36 @@ def link_targets(vault: Path) -> tuple[set, dict]:
     Aksi halde SKIP_FILES'te olan bir dosya (orn. README.md) var olsa
     bile "kirik" ilan edilir.
 
-    Arsiv `ARCHIVE_DIR_MARKER` iceren yollardan gecerli hedef uretmez ve
-    oradaki notlarin baglantilari kirik sayilmaz. Arsivlenmis nota olan link,
-    not tasindiktan sonra da hedefini bulur ve yesil gorunur; oysa o not artik
-    canli dokuman degildir. Bu, olcum icin bosluktur: kalsitirilmis
-    kavramlara isaret eden baglantilar olumlu gorunur ve arsivleme hicbir iz
-    birakmaz. Arsivin kendi ic baglantilari da canli agin parcasi degildir.
+    Arsiv notlarinin kendisi puanlamada taranmaz; ancak aktif notlardan
+    ``ARCHIVE_DIR_MARKER/...`` altindaki gercekten var olan dosyalara
+    tam goreli yol ile verilen wikilink'ler gecerli sayilir. Yalin
+    dosya adi (`[[eski]]`) arsivden cozulmez ve arsiv ici baglantilar
+    kirik sayilmaz.
     """
     valid: set = set()
     note_targets: set = set()
     attachments: set = set()
     for root, dirs, files in os.walk(vault, followlinks=False):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        if ARCHIVE_DIR_MARKER in Path(root).relative_to(vault).as_posix():
-            continue
+        in_archive = ARCHIVE_DIR_MARKER in Path(root).relative_to(vault).parts
         for name in sorted(files):
             path = Path(root) / name
             if path.is_symlink() or not path.is_file():
                 continue
             rel = path.relative_to(vault).as_posix()
+            if in_archive:
+                if name.endswith(".md"):
+                    valid |= {rel, rel[:-3]}
+                else:
+                    attachments.add(rel)
+                continue
             if name.endswith(".md"):
                 note_targets |= {rel, rel[:-3], name, name[:-3]}
             else:
                 # Attachments require their real extension and exact path.
                 # Never accept a different checkout/path through basename fallback.
                 attachments.add(rel)
-    valid = note_targets | attachments
+    valid |= note_targets | attachments
     broken: dict = {}
     for path in iter_notes(vault):
         rel = path.relative_to(vault).as_posix()
@@ -1343,26 +1346,32 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Vault puanlama motoru")
     parser.add_argument("--json", action="store_true", help="makine okunur sonucu yaz")
     parser.add_argument("--quiet", action="store_true", help="rapor dosyasi yazma")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Score-Report.md ve .state/score-state.json dosyalarina yazmadan puani hesapla",
+    )
     args = parser.parse_args()
 
     generated = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     from project_health import collect as project_health
     result = score(collect(), project_health(VAULT))
 
-    if not args.quiet:
+    if not args.quiet and not args.dry_run:
         report = COMPANION / "Score-Report.md"
         try:
             atomic_write(report, render_report(result, generated))
         except (OSError, ValueError):
             logging.error("rapor yazilamadi: %s", report, exc_info=True)
 
-    # Durum **her** calistirmada yazilir. `--json` yalnizca stdout'a makine
-    # okunur sonuc yaziyor; durumu onun arkasina baglamak iki yazici ve
-    # bir sapma uretiyordu: rapor 9.0'i gosterirken saglik paneli haftalik
-    # kapidan gelen 8.7'yi gosteriyordu. `memory_maintain.should_score` bu
-    # dosyayi okuyarak haftalik kapiyi tetikler; yazilmazsa kapi hic acilmaz.
-    # Sema `build_state`te tek yerde tanimli; asagida elle payload kurulmaz.
-    payload = write_state(result, generated)
+    # Durum **her** yazimli calistirmada yazilir (--dry-run haric). `--json`
+    # yalnizca stdout'a makine okunur sonuc yaziyor; durumu onun arkasina
+    # baglamak iki yazici ve bir sapma uretiyordu: rapor 9.0'i gosterirken
+    # saglik paneli haftalik kapidan gelen 8.7'yi gosteriyordu.
+    # `memory_maintain.should_score` bu dosyayi okuyarak haftalik kapiyi
+    # tetikler; yazilmazsa kapi hic acilmaz. Sema `build_state`te tek yerde
+    # tanimli; asagida elle payload kurulmaz.
+    payload = build_state(result, generated) if args.dry_run else write_state(result, generated)
 
     if args.json:
         print(json.dumps(payload, indent=2))

@@ -544,16 +544,33 @@ class LinkResolutionTests(unittest.TestCase):
             _, broken = score.link_targets(root)
             self.assertEqual(broken, {})
 
-    def test_archived_path_form_is_also_broken(self):
-        """Tam yol yazan bir link de arsivdeki notu cozmemez."""
+    def test_archived_full_path_resolves_only_when_target_exists(self):
+        """Arsivdeki mevcut nota tam yol ile verilen link kirik sayilmaz."""
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "\U0001F4E6 900-Archive" / "k").mkdir(parents=True)
             (root / "\U0001F4E6 900-Archive" / "k" / "eski.md").write_text("x", encoding="utf-8")
             (root / "a.md").write_text(
-                "[[\U0001F4E6 900-Archive/k/eski]]", encoding="utf-8")
+                "[[\U0001F4E6 900-Archive/k/eski]] [[\U0001F4E6 900-Archive/k/yok]]",
+                encoding="utf-8",
+            )
+            valid, broken = score.link_targets(root)
+            self.assertIn("\U0001F4E6 900-Archive/k/eski", valid)
+            self.assertEqual(list(broken), ["\U0001F4E6 900-Archive/k/yok"])
+
+    def test_makine_and_veri_cek_are_skipped_from_scan(self):
+        """Makine yedek ve ham veri dizinleri nota/baglanti taramasina girmez."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".makine" / "veri").mkdir(parents=True)
+            (root / ".makine" / "veri" / "ham.md").write_text("[[kirik-makine]]", encoding="utf-8")
+            (root / "\U0001F52E 850-Companion" / "Veri-Cek").mkdir(parents=True)
+            (root / "\U0001F52E 850-Companion" / "Veri-Cek" / "tur.md").write_text("[[kirik-veri]]", encoding="utf-8")
+            (root / "canli.md").write_text("---\ntitle: \"Canli\"\ncreated: 2026-12-02\nmodified: 2026-12-02\ntype: note\ntags: [test]\n---\n\n# Canli\n", encoding="utf-8")
+            notes = list(score.iter_notes(root))
+            self.assertEqual([p.name for p in notes], ["canli.md"])
             _, broken = score.link_targets(root)
-            self.assertEqual(len(broken), 1)
+            self.assertEqual(broken, {})
 
 
 class ParkedProjectTests(unittest.TestCase):
@@ -1199,9 +1216,32 @@ class ScoreStateTests(unittest.TestCase):
                 score.STATE, score.COMPANION = original_state, original_companion
                 sys.argv = original_argv
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_dry_run_writes_neither_report_nor_state(self):
+        original_state, original_companion = score.STATE, score.COMPANION
+        original_argv = sys.argv
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            try:
+                score.STATE = root / ".state"
+                score.COMPANION = root / "companion"
+                score.STATE.mkdir()
+                score.COMPANION.mkdir()
+                existing_state = score.STATE / "score-state.json"
+                existing_report = score.COMPANION / "Score-Report.md"
+                existing_state.write_text('{"sentinel": true}\n', encoding="utf-8")
+                existing_report.write_text("sentinel report\n", encoding="utf-8")
+                sys.argv = ["score.py", "--dry-run", "--json"]
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(score.main(), 0)
+                self.assertEqual(existing_state.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+                self.assertEqual(existing_report.read_text(encoding="utf-8"), "sentinel report\n")
+                out = buf.getvalue()
+                self.assertIn('"overall":', out)
+                self.assertIn("genel ", out)
+            finally:
+                score.STATE, score.COMPANION = original_state, original_companion
+                sys.argv = original_argv
 
 
 class AttachmentLinkTests(unittest.TestCase):
@@ -1220,11 +1260,11 @@ class AttachmentLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);(root/'proofs').mkdir();(root/'proofs/a.json').write_text('{}');(root/'proofs/n.md').write_text('[[a.json]]')
             self.assertEqual(score.link_targets(root)[1],{})
-    def test_archive_or_symlink_attachment_remains_broken(self):
+    def test_archive_attachment_requires_full_path_and_symlink_remains_broken(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);arc=root/'📦 900-Archive';arc.mkdir();(arc/'a.json').write_text('{}');(root/'alias.json').symlink_to(arc/'a.json')
-            (root/'n.md').write_text('[[📦 900-Archive/a.json]] [[alias.json]]')
-            self.assertEqual(len(score.link_targets(root)[1]),2)
+            (root/'n.md').write_text('[[📦 900-Archive/a.json]] [[a.json]] [[alias.json]]')
+            self.assertEqual(sorted(score.link_targets(root)[1]),['a.json','alias.json'])
 
 
 class WikiSyntaxMetricTests(unittest.TestCase):
@@ -1285,3 +1325,7 @@ class FrontmatterHelperEdgeTests(unittest.TestCase):
         self.assertFalse(score.is_intact('   '))
         self.assertTrue(score.matches_noise(''))
         self.assertTrue(score.matches_noise('   '))
+
+
+if __name__ == "__main__":
+    unittest.main()

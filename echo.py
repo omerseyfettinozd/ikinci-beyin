@@ -13,6 +13,7 @@ Provides lightweight, deterministic operations for İkinci Beyin second-brain:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fnmatch
 import json
@@ -22,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -36,13 +38,25 @@ if str(SCRIPTS_DIR) not in sys.path:
 import _portalock
 
 DEFAULT_LOCK_MAX_AGE_SECONDS = 3600  # 1 saat
+_ONE_DAY_SECONDS = 24 * 60 * 60
+_THREE_DAYS_SECONDS = 3 * _ONE_DAY_SECONDS
 _STATE_CLEANUP_RULES: tuple[tuple[str, int], ...] = (
-    ("flush-*.json", 3 * 24 * 60 * 60),
-    ("session_start_time.*", 7 * 24 * 60 * 60),
-    ("session_start_head.*", 7 * 24 * 60 * 60),
-    ("prompt_count.*", 7 * 24 * 60 * 60),
-    ("antigravity-*.json", 7 * 24 * 60 * 60),
+    ("flush-*.json", _THREE_DAYS_SECONDS),
+    ("session_start_time.*", _ONE_DAY_SECONDS),
+    ("session_start_head.*", _ONE_DAY_SECONDS),
+    ("prompt_count.*", _ONE_DAY_SECONDS),
+    ("needs_reflection.*", _ONE_DAY_SECONDS),
+    ("antigravity-*.json", _THREE_DAYS_SECONDS),
+    ("antigravity-start-*.json", _THREE_DAYS_SECONDS),
 )
+
+PREFERENCES_MODES = ("normal", "ekonomik", "manuel")
+DEFAULT_PREFERENCE_MODE = "ekonomik"
+MODE_TO_CONTEXT = {
+    "normal": "resume",
+    "ekonomik": "minimal",
+    "manuel": "manuel",
+}
 
 
 def _busy_vault_processes(root: Path) -> list[int]:
@@ -105,26 +119,35 @@ def run_clean(
             dry_run=dry_run,
         )
     else:
-        cutoff = time.time() - older_than_seconds
-        if state.is_dir():
-            for p in sorted(state.glob("*.lock")):
-                try:
-                    st = p.lstat()
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_mtime <= cutoff \
-                        and _portalock._try_sweep_lock(p, cutoff, dry_run):
-                    swept_locks.append(p)
+        swept_locks = _portalock.sweep_dir_locks(
+            state,
+            older_than_seconds=older_than_seconds,
+            dry_run=dry_run,
+        )
 
     deleted_jsons = 0
     deleted_state_files = 0
+    deleted_lock_dirs = 0
     freed_bytes = 0
     if state.is_dir():
         now = time.time()
         for entry in sorted(state.iterdir(), key=lambda p: p.name):
             name = entry.name
-            # .lock dosyalari yalnizca flock destekli sweep_stale_locks ile yonetilir
+            # .lock dosyalari yalnizca flock destekli sweep ile yonetilir;
+            # yalnizca shell tabanli bos prompt_count.*.lock dizinleri rmdir ile temizlenir.
             if name.endswith(".lock"):
+                if fnmatch.fnmatchcase(name, "prompt_count.*.lock"):
+                    try:
+                        st = entry.lstat()
+                        if stat.S_ISDIR(st.st_mode) and not entry.is_symlink() and st.st_mtime <= now - _ONE_DAY_SECONDS:
+                            if dry_run:
+                                if not any(entry.iterdir()):
+                                    deleted_lock_dirs += 1
+                            else:
+                                entry.rmdir()
+                                deleted_lock_dirs += 1
+                    except OSError:
+                        pass
                 continue
             max_age = next(
                 (age for pattern, age in _STATE_CLEANUP_RULES if fnmatch.fnmatchcase(name, pattern)),
@@ -148,15 +171,17 @@ def run_clean(
                 pass
 
     action_label = "Would delete" if dry_run else "Deleted"
+    extra = f", {deleted_lock_dirs} stale lock dirs" if deleted_lock_dirs else ""
     print(
         f"[clean] {action_label}: {len(swept_locks)} orphaned locks, "
-        f"{deleted_jsons} stale flush dumps, {deleted_state_files} stale state files."
+        f"{deleted_jsons} stale flush dumps, {deleted_state_files} stale state files{extra}."
     )
     print(f"[clean] Freed space: {freed_bytes / 1024:.1f} KB")
     return {
         "locks": swept_locks,
         "flush_dumps": deleted_jsons,
         "state_files": deleted_state_files,
+        "lock_dirs": deleted_lock_dirs,
         "freed_bytes": freed_bytes,
         "dry_run": dry_run,
     }
@@ -183,6 +208,117 @@ def run_makbuz(n: int, plan: bool = False) -> None:
             for satir in m.get("geri_alma_plani", []):
                 print(f"    {satir}")
         print()
+
+
+def preferences_path(state_dir: Path | None = None) -> Path:
+    return (state_dir if state_dir is not None else STATE_DIR) / "preferences.json"
+
+
+def load_preferences(state_dir: Path | None = None) -> tuple[dict[str, str], bool]:
+    """Tercih dosyasini oku; (sozluk, dosyadan_okundu_mu) dondur."""
+    path = preferences_path(state_dir)
+    if not path.is_file():
+        return {"mode": DEFAULT_PREFERENCE_MODE, "default_project": ""}, False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {"mode": DEFAULT_PREFERENCE_MODE, "default_project": ""}, False
+    if not isinstance(raw, dict):
+        return {"mode": DEFAULT_PREFERENCE_MODE, "default_project": ""}, False
+    mode = str(raw.get("mode") or "").strip()
+    if mode not in PREFERENCES_MODES:
+        mode = DEFAULT_PREFERENCE_MODE
+    project = str(raw.get("default_project") or "").strip()
+    return {"mode": mode, "default_project": project}, True
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def save_preferences(prefs: dict[str, str], state_dir: Path | None = None) -> Path:
+    path = preferences_path(state_dir)
+    mode = str(prefs.get("mode") or DEFAULT_PREFERENCE_MODE).strip()
+    if mode not in PREFERENCES_MODES:
+        raise ValueError(f"Gecersiz mod: {mode}")
+    project = str(prefs.get("default_project") or "").strip()
+    data = {"mode": mode, "default_project": project}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _portalock.open_exclusive(_portalock.lock_path_for(path)):
+        _atomic_write_json(path, data)
+    return path
+
+
+def run_mod(
+    mode: str | None = None,
+    project: str | None = None,
+    clear_project: bool = False,
+    state_dir: Path | None = None,
+) -> dict[str, str]:
+    """Kalici baglam modunu ve varsayilan projeyi goster veya guncelle."""
+    prefs, exists = load_preferences(state_dir)
+    changed = mode is not None or project is not None or clear_project
+    if changed:
+        if mode is not None:
+            prefs["mode"] = mode
+        if clear_project:
+            prefs["default_project"] = ""
+        elif project is not None:
+            prefs["default_project"] = project.strip()
+        save_preferences(prefs, state_dir)
+        exists = True
+
+    active_mode = prefs["mode"]
+    mapped = MODE_TO_CONTEXT.get(active_mode, "minimal")
+    proj_label = prefs["default_project"] or "(yok)"
+    source_label = "preferences.json" if exists else "varsayılan; preferences.json henüz yok"
+    action = "Güncellendi" if changed else "Etkin"
+    print(f"[mod] {action}: {active_mode} -> {mapped} ({source_label}) | varsayılan proje: {proj_label}")
+    return prefs
+
+
+def run_triyaj(argv: list[str] | None = None) -> int:
+    """Gunluk durum ozetini (triyaj.py) calistir."""
+    import triyaj
+    return triyaj.main(argv)
+
+
+def _count_open_checkboxes(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        return sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.startswith("- [ ]"))
+    except OSError:
+        return 0
+
+
+def _count_pending_yakala(vault: Path) -> int:
+    yakala_dir = vault / "📥 000-Inbox" / "Yakala"
+    if not yakala_dir.is_dir():
+        return 0
+    count = 0
+    for p in yakala_dir.glob("*.md"):
+        try:
+            with p.open(encoding="utf-8", errors="replace") as handle:
+                head = handle.read(400)
+        except OSError:
+            continue
+        if "\ndurum: bekliyor\n" in head or head.startswith("durum: bekliyor\n"):
+            count += 1
+    return count
 
 
 def run_doctor() -> None:
@@ -250,6 +386,29 @@ def run_doctor() -> None:
         print("  [OK] memory_search.py mevcut.")
     else:
         print("  [HATA] memory_search.py eksik.")
+
+    # 6. Oturum, Mod ve Kuyruk Durumu
+    print("\n[6] Oturum, Mod ve Kuyruk Durumu:")
+    prefs, pref_exists = load_preferences(STATE_DIR)
+    pref_tag = prefs["mode"] if pref_exists else f"{prefs['mode']} (varsayılan)"
+    proj_tag = prefs["default_project"] or "yok"
+    print(f"  - Aktif mod:        {pref_tag} | varsayılan proje: {proj_tag}")
+    open_tasks = _count_open_checkboxes(COMPANION_DIR / "Action-Queue.md")
+    open_loops = _count_open_checkboxes(COMPANION_DIR / "Open-Loops.md")
+    print(f"  - Acik kuyruk:      {open_tasks} görev, {open_loops} açık soru")
+    pending_yakala = _count_pending_yakala(VAULT_ROOT)
+    print(f"  - Bekleyen Yakala:  {pending_yakala} kart")
+    try:
+        import receipt
+        latest_receipts = receipt.son(STATE_DIR, 1)
+    except Exception:
+        latest_receipts = []
+    if latest_receipts:
+        last_m = latest_receipts[0]
+        last_ts = last_m.get("bitis") or last_m.get("baslangic") or "?"
+        print(f"  - Son makbuz:       {last_ts} (oturum {str(last_m.get('anahtar', '?'))[:8]})")
+    else:
+        print("  - Son makbuz:       henüz makbuz yok")
 
     print("\n" + "=" * 60)
 
@@ -426,9 +585,8 @@ def run_queue_unretire(text: str) -> None:
         sys.exit(1)
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with (STATE_DIR / "maintenance.lock").open("a+") as lock:
-        with _portalock.exclusive(lock):
-            hit = memory_maintain.unretire_records(registry_path, text)
+    with _portalock.open_exclusive(STATE_DIR / "maintenance.lock"):
+        hit = memory_maintain.unretire_records(registry_path, text)
 
     if hit:
         print(f"[queue] Kuyruğa geri alındı ({len(hit)}): {', '.join(hit)}")
@@ -467,7 +625,6 @@ def main(argv: list[str] | None = None) -> None:
     search_p.add_argument("--json", action="store_true",
                           help="Makine okunur JSON çıktı.")
 
-
     # status
     subparsers.add_parser("status", help="Aktif thread ve son handoff durumunu göster.")
 
@@ -486,6 +643,16 @@ def main(argv: list[str] | None = None) -> None:
     prompt_p.add_argument("text", help="Aklındaki kaba/salaş istek metni.")
 
     subparsers.add_parser("verify", help="Tüm testleri koş ve test makbuzunu yenile (~2 dk; panolar bunu okur).")
+
+    # mod
+    mod_p = subparsers.add_parser("mod", help="Kalıcı bağlam modunu (normal, ekonomik, manuel) ve varsayılan projeyi yönet.")
+    mod_p.add_argument("mode", nargs="?", choices=PREFERENCES_MODES, help="Ayarlanacak mod (normal, ekonomik, manuel).")
+    mod_p.add_argument("--proje", dest="project", help="Varsayılan proje adını ayarla.")
+    mod_p.add_argument("--proje-temizle", action="store_true", help="Varsayılan proje tercihini temizle.")
+
+    # triyaj
+    triyaj_p = subparsers.add_parser("triyaj", help="Günlük durum özeti (yarım iş, kuyruk, makbuz, yakala).")
+    triyaj_p.add_argument("--json", action="store_true", help="Makine okunur JSON çıktı.")
 
     # queue
     queue_p = subparsers.add_parser("queue", help="Kuyruk kayıtlarını yönet.")
@@ -513,6 +680,12 @@ def main(argv: list[str] | None = None) -> None:
         run_makbuz(args.son, plan=args.plan)
     elif args.command == "verify":
         run_verify()
+    elif args.command == "mod":
+        run_mod(mode=args.mode, project=args.project, clear_project=args.proje_temizle)
+    elif args.command == "triyaj":
+        rc = run_triyaj(["--json"] if args.json else [])
+        if rc:
+            sys.exit(rc)
     elif args.command == "queue" and args.queue_command == "unretire":
         run_queue_unretire(args.text)
 

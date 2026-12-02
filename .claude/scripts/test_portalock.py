@@ -270,5 +270,107 @@ class SweepInodeGuardTests(unittest.TestCase):
                 self.assertFalse(_portalock._try_sweep_lock(lock, time.time() - 3600, False))
             self.assertTrue(lock.exists())
 
+
+class OpenExclusiveTests(unittest.TestCase):
+    def test_open_exclusive_acquires_and_blocks_contender(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock_path = Path(folder) / "state.lock"
+            with _portalock.open_exclusive(lock_path) as handle:
+                self.assertIsNotNone(handle)
+                with _portalock.open_exclusive(lock_path, blocking=False) as contender:
+                    self.assertIsNone(contender)
+            with _portalock.open_exclusive(lock_path, blocking=False) as reacquired:
+                self.assertIsNotNone(reacquired)
+
+    def test_open_exclusive_retries_when_unlinked_before_flock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock_path = Path(folder) / "race.lock"
+            real_acquire = _portalock.acquire
+            attempts = {"count": 0}
+
+            def racing_acquire(handle, blocking=True):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    lock_path.unlink(missing_ok=True)
+                return real_acquire(handle, blocking=blocking)
+
+            with patch.object(_portalock, "acquire", side_effect=racing_acquire):
+                with _portalock.open_exclusive(lock_path) as handle:
+                    self.assertIsNotNone(handle)
+                    fd_st = os.fstat(handle.fileno())
+                    path_st = os.lstat(lock_path)
+                    self.assertEqual((fd_st.st_ino, fd_st.st_dev), (path_st.st_ino, path_st.st_dev))
+            self.assertEqual(attempts["count"], 2)
+
+    def test_open_exclusive_raises_after_five_inode_mismatches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock_path = Path(folder) / "swap.lock"
+            real_lstat = os.lstat
+            calls = {"count": 0}
+
+            def mismatching_lstat(path, *a, **k):
+                st = real_lstat(path, *a, **k)
+                if Path(path) == lock_path:
+                    calls["count"] += 1
+                    return os.stat_result((st.st_mode, st.st_ino + calls["count"]) + tuple(st)[2:])
+                return st
+
+            with patch.object(_portalock.os, "lstat", side_effect=mismatching_lstat):
+                with self.assertRaises(TimeoutError):
+                    with _portalock.open_exclusive(lock_path):
+                        pass
+            self.assertEqual(calls["count"], 5)
+
+    def test_open_exclusive_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "target.txt"
+            target.write_text("keep", encoding="utf-8")
+            link = root / "sym.lock"
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                with _portalock.open_exclusive(link):
+                    pass
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
+class SweepDirLocksTests(unittest.TestCase):
+    def _touch_age(self, path: Path, age_seconds: float, content: bytes = b"") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        stamp = time.time() - age_seconds
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_sweep_dir_locks_pattern_and_safety(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            stale = self._touch_age(state / "flush-old.lock", 7200)
+            fresh = self._touch_age(state / "flush-fresh.lock", 60)
+            nonempty = self._touch_age(state / "flush-nonempty.lock", 7200, b"x")
+            other = self._touch_age(state / "antigravity-start-old.json.lock", 7200)
+            nested = self._touch_age(state / "sub" / "flush-nested.lock", 7200)
+            held = self._touch_age(state / "flush-held.lock", 7200)
+            target = self._touch_age(state / "real.txt", 7200)
+            sym = state / "flush-sym.lock"
+            sym.symlink_to(target)
+
+            with held.open("a+b") as lock_handle, _portalock.exclusive(lock_handle):
+                dry = _portalock.sweep_dir_locks(state, older_than_seconds=3600, pattern="flush-*.lock", dry_run=True)
+                self.assertEqual(dry, [stale])
+                self.assertTrue(stale.exists())
+
+                removed = _portalock.sweep_dir_locks(state, older_than_seconds=3600, pattern="flush-*.lock", dry_run=False)
+                self.assertEqual(removed, [stale])
+
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(nonempty.exists())
+            self.assertTrue(other.exists())
+            self.assertTrue(nested.exists())
+            self.assertTrue(held.exists())
+            self.assertTrue(sym.is_symlink())
+            self.assertTrue(target.exists())
+
 if __name__ == "__main__":
     unittest.main()

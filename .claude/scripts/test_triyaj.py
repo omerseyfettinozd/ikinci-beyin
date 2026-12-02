@@ -88,6 +88,38 @@ class TriyajTests(unittest.TestCase):
             out = triyaj.md(v)
             self.assertIn("**p** (main): 2 commitlenmemiş dosya", out)
             self.assertIn("## Yakala: 1 kart bekliyor", out)
+            self.assertNotIn("Devir uyarıları", out)
+
+    def test_receipt_missing_handoff_shows_warning_in_triyaj(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            rdir = state / "receipts" / "2026-12-02"
+            rdir.mkdir(parents=True)
+            (rdir / "120000-sess1234.json").write_text(
+                '{"anahtar": "sess1234", "bitis": "2026-12-02T12:00:00+03:00", "dosyalar": ["300-Projects/Rowl-Engine.md"]}',
+                encoding="utf-8",
+            )
+            (rdir / "110000-sess5678.json").write_text(
+                '{"anahtar": "sess5678", "bitis": "2026-12-02T11:00:00+03:00", "dosyalar": ["300-Projects/Ok.md", "🔮 850-Companion/Last-Session.md"]}',
+                encoding="utf-8",
+            )
+            uyarilar = triyaj.devir_uyarilari(state=state, n=3)
+            self.assertEqual(len(uyarilar), 1)
+            self.assertEqual(uyarilar[0]["anahtar"], "sess1234")
+            self.assertEqual(uyarilar[0]["notlar"], ["Rowl-Engine"])
+            v = {
+                "zaman": "z",
+                "depolar": [],
+                "son_oturumlar": [],
+                "son_notlar": [],
+                "kuyruk": {"acik_toplam": 0, "son_gunler": []},
+                "yakala_bekleyen": 0,
+                "devir_eksikleri": uyarilar,
+            }
+            out = triyaj.md(v)
+            self.assertIn("## Devir uyarıları", out)
+            self.assertIn("sess1234", out)
+            self.assertIn("Rowl-Engine", out)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
     Inject relational memory, rules, recent journal context, and the knowledge
     index. Windows port of session-start.sh.
@@ -55,7 +55,31 @@ function Get-BeyinFileLines {
 # stops capture. A character budget is used because lines run 200-600 chars:
 # a line cap either overflows the section or gets silently truncated, and the
 # truncation flag is an error signal.
+$prefsFile = Join-Path $script:BeyinStateDir 'preferences.json'
+if (Test-Path -LiteralPath $prefsFile -PathType Leaf) {
+    try {
+        $prefs = Get-Content -LiteralPath $prefsFile -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($prefs -is [pscustomobject]) {
+            if ([string]::IsNullOrWhiteSpace($env:BEYIN_CONTEXT_MODE) -and $prefs.PSObject.Properties['mode']) {
+                switch ("$($prefs.mode)".Trim()) {
+                    'normal'   { $env:BEYIN_CONTEXT_MODE = 'resume' }
+                    'ekonomik' { $env:BEYIN_CONTEXT_MODE = 'minimal' }
+                    'manuel'   { $env:BEYIN_CONTEXT_MODE = 'manuel' }
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($env:AI_PROJECT) -and [string]::IsNullOrWhiteSpace($env:PROJECT_NAME) -and $prefs.PSObject.Properties['default_project']) {
+                $prefProject = "$($prefs.default_project)".Trim()
+                if (-not [string]::IsNullOrEmpty($prefProject)) {
+                    $env:AI_PROJECT = $prefProject
+                }
+            }
+        }
+    }
+    catch { }
+}
+
 $resume = $env:BEYIN_CONTEXT_MODE -eq 'resume'
+$manual = ($env:BEYIN_CONTEXT_MODE -eq 'manuel') -or ($env:BEYIN_CONTEXT_MODE -eq 'manual')
 $lastSession = ''
 $lastSessionPath = Join-Path $script:BeyinMemoryDir 'Last-Session.md'
 $sessionHeadingPattern = '^## (?:Session:|.+ (?:\u2014|\u2013|-) [0-9]{4}-[0-9]{2}-[0-9]{2}(?:$|[^0-9])|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:$|[^0-9]))'
@@ -117,15 +141,17 @@ $rules = ''
 $rulesPath = Join-Path $script:BeyinMemoryDir 'Kurallar.md'
 $python = Get-BeyinPython
 $ruleReader = Join-Path $script:BeyinProjectDir '.claude/scripts/context_rules.py'
-if ($python -and (Test-Path -LiteralPath $ruleReader)) {
-    try {
-        $ruleOutput = @(& $python $ruleReader --vault $script:BeyinProjectDir 2>$null)
-        if ($LASTEXITCODE -eq 0) { $rules = $ruleOutput -join "`n" }
-    } catch { }
-}
-if (-not $rules) {
-    $lines = Get-BeyinFileLines -Path $rulesPath
-    $rules = ($lines | Select-Object -First 60) -join "`n"
+if (-not $manual) {
+    if ($python -and (Test-Path -LiteralPath $ruleReader)) {
+        try {
+            $ruleOutput = @(& $python $ruleReader --vault $script:BeyinProjectDir 2>$null)
+            if ($LASTEXITCODE -eq 0) { $rules = $ruleOutput -join "`n" }
+        } catch { }
+    }
+    if (-not $rules) {
+        $lines = Get-BeyinFileLines -Path $rulesPath
+        $rules = ($lines | Select-Object -First 60) -join "`n"
+    }
 }
 
 # session-start.sh -- the FIRST '## ' heading (newest first) and 24 lines.
@@ -178,19 +204,21 @@ if ($resume -and $dailyFile) {
 # session-start.sh:93-107 -- the bare marker plus every per-session one. Each is
 # read, turned into a warning, and DELETED: debt is shown once, then cleared.
 $reflectionParts = [System.Collections.Generic.List[string]]::new()
-$reflectionFiles = [System.Collections.Generic.List[string]]::new()
-$reflectionFiles.Add((Join-Path $script:BeyinStateDir 'needs_reflection'))
-foreach ($f in @(Get-ChildItem -LiteralPath $script:BeyinStateDir -File -Filter 'needs_reflection.*' -ErrorAction SilentlyContinue)) {
-    $reflectionFiles.Add($f.FullName)
-}
-foreach ($path in $reflectionFiles) {
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-    $detail = ''
-    try { $detail = "$(Get-Content -LiteralPath $path -TotalCount 1 -ErrorAction Stop)".Trim() } catch { }
-    if (-not [string]::IsNullOrEmpty($detail)) {
-        $reflectionParts.Add("Önceki oturum hafıza güncellemeden bitti: $detail. Anlamlı bir şey olduysa 🔮 850-Companion dosyalarını güncelle.")
+if (-not $manual) {
+    $reflectionFiles = [System.Collections.Generic.List[string]]::new()
+    $reflectionFiles.Add((Join-Path $script:BeyinStateDir 'needs_reflection'))
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:BeyinStateDir -File -Filter 'needs_reflection.*' -ErrorAction SilentlyContinue)) {
+        $reflectionFiles.Add($f.FullName)
     }
-    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    foreach ($path in $reflectionFiles) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $detail = ''
+        try { $detail = "$(Get-Content -LiteralPath $path -TotalCount 1 -ErrorAction Stop)".Trim() } catch { }
+        if (-not [string]::IsNullOrEmpty($detail)) {
+            $reflectionParts.Add("Önceki oturum hafıza güncellemeden bitti: $detail. Anlamlı bir şey olduysa 🔮 850-Companion dosyalarını güncelle.")
+        }
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    }
 }
 $reflection = $reflectionParts -join "`n"
 
@@ -248,6 +276,7 @@ $capDiagnostic = 'Beyin uyarısı: Oturum başlangıç bağlamı 16.000 karakter
 
 function Build-BeyinContext {
     <# session-start.sh:144-156 -- section order is part of the contract. #>
+    if ($manual) { return '' }
     $sb = [System.Text.StringBuilder]::new()
     if ($reflection)  { [void]$sb.Append("$reflection`n`n") }
 

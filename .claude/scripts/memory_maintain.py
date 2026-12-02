@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
 import logging
 import os
@@ -15,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 import _portalock
@@ -121,7 +124,9 @@ def is_noise_record(text: str) -> bool:
 
 _APPROVAL_QUESTION = re.compile(
     r"\b(?:onay\w*|kabul\s+\w+|doğrula\w*|beklenti\w*\s+(?:karşılıyor|uygun))\s+m[ıiuü]\b"
-    r"|kullanıcı\s+tarafından\s+(?:onay|kabul|doğrula)",
+    r"|kullanıcı\s+tarafından\s+(?:onay|kabul|doğrula)"
+    r"|\b(?:kabul\s+(?:ediyor|edilmesi)|karar\s+verilmemiş|kullanıcı\s+onayına\s+bağlı|onay\s+verirse)\b"
+    r"|(?:kullanıcı(?:\s*,|\s+tarafından|\s+onay\w*|nın\s+beklenti\w*)|ajanın\s+öner\w*|\b(?:onay\w*|kabul\s+ed\w*|doğrula\w*)\b)[^\n]*(?:\.{3}|…)\s*$",
     re.IGNORECASE)
 
 
@@ -949,10 +954,10 @@ def _maintain_locked() -> None:
     save_concept_queue(state_dir, candidates)
     atomic_write(VAULT / 'knowledge' / 'Concept-Queue.md', render_concept_queue(candidates))
 
-    if should_refresh_restore_proof(state_dir):
+    if should_refresh_restore_proof(state_dir, backup_dir=VAULT.parent / 'second-brain-backups'):
         try:
             import memory_backup
-            memory_backup.dry_run_restore(state_dir=state_dir)
+            memory_backup.dry_run_restore(backup_dir=VAULT.parent / 'second-brain-backups', state_dir=state_dir)
         except Exception:
             logging.error("Auto dry-run-restore failed", exc_info=True)
 
@@ -977,18 +982,33 @@ def should_curate(today: dt.date, last_iso: str | None) -> tuple[bool, str]:
 
 
 def should_score(state: Path, max_age_days: int = 7) -> bool:
-    """Puanlama zamani doldu mu: ilk calisma, 7 gunden eski veya hatali."""
+    """Puanlama zamani doldu mu: ilk calisma, 7 gunden eski, hatali veya yeni test kabulu."""
     try:
         data = json.loads((state / 'score-state.json').read_text(encoding='utf-8'))
         stamp = dt.datetime.fromisoformat(str(data.get('generated', '')))
     except (OSError, ValueError, TypeError):
         return True
-    if not stamp.tzinfo:
-        stamp = dt.datetime.now().astimezone() - dt.timedelta(hours=stamp)
+    if stamp.tzinfo is None:
+        stamp = stamp.astimezone()
+    try:
+        acceptance_path = state / 'test-acceptance.json'
+        if acceptance_path.is_file() and not acceptance_path.is_symlink():
+            acc_data = json.loads(acceptance_path.read_text(encoding='utf-8'))
+            acc_stamp = dt.datetime.fromisoformat(str(acc_data.get('generated', '')))
+            if acc_stamp.tzinfo is None:
+                acc_stamp = acc_stamp.astimezone()
+            if acc_stamp > stamp:
+                return True
+    except (OSError, ValueError, TypeError):
+        pass
     return (dt.datetime.now().astimezone() - stamp).days >= max_age_days
 
 
-def should_refresh_restore_proof(state: Path, max_age_days: int = 30) -> bool:
+def should_refresh_restore_proof(
+    state: Path,
+    max_age_days: int = 30,
+    backup_dir: Path | None = None,
+) -> bool:
     try:
         proof = json.loads((state / 'restore-test.json').read_text(encoding='utf-8'))
         ts = dt.datetime.fromisoformat(str(proof.get('ts', '')))
@@ -998,7 +1018,37 @@ def should_refresh_restore_proof(state: Path, max_age_days: int = 30) -> bool:
         return True
     now = dt.datetime.now().astimezone()
     age_days = (now - ts).days if ts.tzinfo else (dt.datetime.now() - ts).days
-    return age_days >= max_age_days
+    if age_days >= max_age_days:
+        return True
+
+    resolved_backup_dir = backup_dir
+    if resolved_backup_dir is None:
+        if state.name == '.state' and state.parent.name == 'scripts' and state.parent.parent.name == '.claude':
+            resolved_backup_dir = state.parent.parent.parent.parent / 'second-brain-backups'
+        elif state == VAULT / '.claude/scripts/.state':
+            resolved_backup_dir = VAULT.parent / 'second-brain-backups'
+
+    if resolved_backup_dir is not None and resolved_backup_dir.is_dir():
+        try:
+            backups = sorted(resolved_backup_dir.glob('brain-*.zip'), key=lambda path: path.stat().st_mtime)
+        except OSError:
+            return True
+        if backups:
+            latest = backups[-1]
+            if latest.is_symlink():
+                return True
+            if proof.get('archive') != latest.name or not proof.get('archive_sha256'):
+                return True
+            try:
+                digest = hashlib.sha256()
+                with latest.open('rb') as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(block)
+                if proof['archive_sha256'] != digest.hexdigest():
+                    return True
+            except OSError:
+                return True
+    return False
 
 
 def curate_queues(records: dict) -> dict:
@@ -1556,6 +1606,35 @@ def remote_sync_row(result: dict) -> tuple[str, str]:
                   '(yerel upstream; canli uzak kontrol yok)')
 
 
+def _latest_local_backup_info(vault: Path) -> tuple[Path, float] | None:
+    """Return the newest non-symlink local backup archive and its conservative age in hours."""
+    backup_dir = vault.parent / 'second-brain-backups'
+    if not backup_dir.is_dir():
+        return None
+    try:
+        backups = sorted(backup_dir.glob('brain-*.zip'), key=lambda path: path.stat().st_mtime)
+    except OSError:
+        return None
+    if not backups:
+        return None
+    latest = backups[-1]
+    if latest.is_symlink():
+        return None
+    try:
+        age_hours = (dt.datetime.now(dt.timezone.utc).timestamp() - latest.stat().st_mtime) / 3600
+        import memory_backup
+        named_date = memory_backup.parse_archive_date(latest.name)
+        if named_date is not None:
+            named_age = (dt.datetime.now() - named_date).total_seconds() / 3600
+            if named_age < 0:
+                age_hours = named_age
+            elif age_hours >= 0:
+                age_hours = max(age_hours, named_age)
+        return latest, age_hours
+    except (OSError, ValueError):
+        return None
+
+
 def backup_service_health(vault: Path) -> tuple[str, str]:
     """Read the last systemd attempt only for this exact vault; never run it."""
     executable = shutil.which('systemctl')
@@ -1586,14 +1665,25 @@ def backup_service_health(vault: Path) -> tuple[str, str]:
         started = int(values.get('ExecMainStartTimestampMonotonic', '0'))
         status = int(values.get('ExecMainStatus', '-1'))
         outcome = values.get('Result', '')
-        if started <= 0 or status < 0:
-            return '🟡', 'bilinmiyor; tamamlanmış yedek denemesi kanıtı yok'
-        if outcome == 'success' and status == 0:
-            return '🟢', 'son servis denemesi başarılı; arşiv bütünlüğü ve yaşı ayrı ölçülür'
         failures = {'exit-code', 'signal', 'core-dump', 'timeout', 'watchdog',
                     'start-limit-hit', 'resources', 'protocol', 'oom-kill'}
         if outcome in failures or status > 0:
             return '🔴', 'son yedek denemesi başarısız; mevcut arşiv yeni snapshot kanıtı değildir'
+        if outcome == 'success' and status == 0:
+            if started > 0:
+                return '🟢', 'son servis denemesi başarılı; arşiv bütünlüğü ve yaşı ayrı ölçülür'
+            latest_info = _latest_local_backup_info(vault)
+            if latest_info is not None:
+                latest, age_hours = latest_info
+                return '🟢', f"bu boot'ta çalışmadı (Result=success); son arşiv {latest.name} ({age_hours:.1f} saat)"
+            return '🟢', "son servis denemesi başarılı (Result=success); bu boot'ta henüz çalışmadı"
+        if started <= 0 or status < 0:
+            if outcome == '' and status <= 0:
+                latest_info = _latest_local_backup_info(vault)
+                if latest_info is not None and 0 <= latest_info[1] <= 36:
+                    latest, age_hours = latest_info
+                    return '🟢', f"bu boot'ta çalışmadı; son arşiv taze: {latest.name} ({age_hours:.1f} saat)"
+            return '🟡', 'bilinmiyor; tamamlanmış yedek denemesi kanıtı yok'
         return '🟡', 'bilinmiyor; son deneme sonucu tanınmıyor'
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return '🟡', 'bilinmiyor; servis kontrolü tamamlanamadı'
@@ -1721,6 +1811,40 @@ def publish_health(state: Path, health: dict) -> None:
     # Commit esligi calisma agacinin veya yerel ZIP yedeginin esligi degildir.
     sync_status, sync_detail = remote_sync_row(check_remote_sync(VAULT))
     rows.append(('Uzak eşitleme', sync_status, sync_detail))
+
+    remote_backup_path = state / 'uzak-yedek.json'
+    if remote_backup_path.exists() or remote_backup_path.is_symlink():
+        try:
+            if remote_backup_path.is_symlink():
+                raise ValueError('unsafe-remote-backup-link')
+            remote_data = json.loads(remote_backup_path.read_text(encoding='utf-8'))
+            if not isinstance(remote_data, dict):
+                raise ValueError('invalid-remote-backup')
+            remote_state = str(remote_data.get('durum') or remote_data.get('status') or '')
+            remote_time_raw = str(remote_data.get('zaman') or remote_data.get('ts') or '')
+            remote_detail_text = str(remote_data.get('ayrinti') or remote_data.get('detail') or '')
+            remote_stamp = dt.datetime.fromisoformat(remote_time_raw)
+            if remote_stamp.tzinfo is None:
+                remote_stamp = remote_stamp.astimezone()
+            remote_age_hours = (dt.datetime.now().astimezone() - remote_stamp).total_seconds() / 3600
+            if remote_state == 'ok':
+                if -0.1 <= remote_age_hours <= 48:
+                    rb_status = '🟢'
+                    rb_detail = f"ok ({max(0.0, remote_age_hours):.1f} saat önce)"
+                    if remote_detail_text:
+                        rb_detail += f"; {remote_detail_text}"
+                else:
+                    rb_status = '🟡'
+                    rb_detail = f"bayat veya geçersiz zaman ({remote_age_hours:.1f} saat); {remote_detail_text}"
+            elif remote_state:
+                rb_status = '🔴'
+                rb_detail = f"{remote_state}; {remote_detail_text} ({remote_time_raw[:19]})".strip()
+            else:
+                rb_status = '🟡'
+                rb_detail = 'uzak yedek durumu bilinmiyor'
+        except (OSError, ValueError, TypeError):
+            rb_status, rb_detail = '🟡', 'uzak yedek kaydı okunamadı'
+        rows.append(('Uzak yedek', rb_status, rb_detail))
 
     # Disk and storage health metric
     try:
@@ -1881,11 +2005,41 @@ def trim_last_session(companion: Path, archive_dir: Path, keep: int = LAST_SESSI
     return len(moved)
 
 
+def maybe_auto_clean(
+    vault: Path,
+    state_dir: Path,
+    max_age_seconds: int = 86400,
+    dry_run: bool = False,
+) -> bool:
+    """Bakım koşusunda günde bir kez .state temizliğini (echo.run_clean) tetikle."""
+    stamp = state_dir / "last-auto-clean"
+    now = time.time()
+    try:
+        if stamp.is_file() and (now - stamp.stat().st_mtime) < max_age_seconds:
+            return False
+    except OSError:
+        pass
+
+    vault_str = str(vault)
+    fallback_root = str(Path(__file__).resolve().parents[2])
+    if (vault / "echo.py").is_file() and vault_str not in sys.path:
+        sys.path.insert(0, vault_str)
+    elif fallback_root not in sys.path:
+        sys.path.insert(0, fallback_root)
+    import echo
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        echo.run_clean(dry_run=dry_run, vault_root=vault, state_dir=state_dir)
+
+    if not dry_run:
+        atomic_write(stamp, "")
+    return True
+
+
 def maintain() -> None:
     state = VAULT / ".claude/scripts/.state"
     state.mkdir(parents=True, exist_ok=True)
-    with (state / "maintenance.lock").open("a+") as lock:
-        with _portalock.exclusive(lock):
+    with _portalock.open_exclusive(state / "maintenance.lock", mode="a+"):
             health_path = state / 'maintenance-health.json'
             try:
                 health = json.loads(health_path.read_text(encoding="utf-8")) if health_path.exists() else {}
@@ -1908,6 +2062,10 @@ def maintain() -> None:
                     trim_last_session(COMPANION, VAULT / "📦 900-Archive")
             except (OSError, ValueError):
                 health['last_session_trim'] = 'failed'
+            try:
+                maybe_auto_clean(VAULT, state)
+            except Exception:
+                logging.error("Auto clean failed", exc_info=True)
             publish_health(state, health)
 
 
@@ -1929,7 +2087,7 @@ def main() -> int:
             if args.apply:
                 state = VAULT / '.claude/scripts/.state'
                 state.mkdir(parents=True, exist_ok=True)
-                with (state / 'maintenance.lock').open('a+') as lock, _portalock.exclusive(lock):
+                with _portalock.open_exclusive(state / 'maintenance.lock', mode='a+'):
                     report = compact_revisions(apply=True)
             else:
                 report = compact_revisions(apply=False)
@@ -1956,7 +2114,7 @@ def main() -> int:
     if args.health_only:
         state = VAULT / '.claude/scripts/.state'
         state.mkdir(parents=True, exist_ok=True)
-        with (state / 'maintenance.lock').open('a+') as handle, _portalock.exclusive(handle):
+        with _portalock.open_exclusive(state / 'maintenance.lock', mode='a+'):
             try:
                 health = json.loads((state / 'maintenance-health.json').read_text())
                 if not isinstance(health, dict) or health.get('status') not in ('ok','failed','unknown') or not isinstance(health.get('last_attempt'),str):
@@ -2045,8 +2203,7 @@ def reopen_record_scoped(identity: str, *, expected_record_sha256: str,
                 raise ValueError('unsafe-scoped-record-path')
     if not state.is_dir():
         raise ValueError('existing-maintenance-state-required')
-    fd = os.open(lock_path, os.O_RDWR | (0 if dry_run else os.O_CREAT) | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    with os.fdopen(fd, 'a+') as lock, _portalock.exclusive(lock):
+    with _portalock.open_exclusive(lock_path, mode='r+' if dry_run else 'a+'):
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
@@ -2165,8 +2322,7 @@ def publish_scoped_queue(selected_record_sha256: dict, *, expected_queue_sha256:
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError('projection-input-over-read-budget')
         return raw
-    fd = os.open(lock_path, os.O_RDWR | (0 if dry_run else os.O_CREAT) | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    with os.fdopen(fd, 'a+') as lock, _portalock.exclusive(lock):
+    with _portalock.open_exclusive(lock_path, mode='r+' if dry_run else 'a+'):
         registry_raw = read_bounded(store)
         registry = json.loads(registry_raw)
         if not isinstance(registry, dict) or registry.get('version') != 1 or not isinstance(registry.get('records'), dict):
@@ -2245,8 +2401,7 @@ def edit_record(identity, text=None, checked=None, superseded_by=None, reason=No
         raise ValueError('text-must-be-one-nonempty-line')
     state = VAULT / '.claude/scripts/.state'
     state.mkdir(parents=True, exist_ok=True)
-    with (state / 'maintenance.lock').open('a+') as lock:
-        with _portalock.exclusive(lock):
+    with _portalock.open_exclusive(state / 'maintenance.lock', mode='a+'):
             path = COMPANION / 'Memory-Records.json'
             registry = load_registry_with_archive(path)
             record = registry['records'][identity]

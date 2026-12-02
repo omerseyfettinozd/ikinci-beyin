@@ -34,6 +34,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("__pycache__", _config.SKIP_DIRS)
         self.assertIn(".venv", _config.SKIP_DIRS)
         self.assertIn("node_modules", _config.SKIP_DIRS)
+        self.assertIn(".makine", _config.SKIP_DIRS)
+        self.assertIn("Veri-Cek", _config.SKIP_DIRS)
 
     def test_now_iso_timezone_aware(self):
         """now_iso should return valid ISO timestamp with timezone offset."""

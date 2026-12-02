@@ -97,6 +97,74 @@ def exclusive(handle: IO[Any], blocking: bool = True) -> Iterator[bool]:
             _release(handle)
 
 
+def _open_lock_nofollow(path: Path, mode: str) -> IO[Any]:
+    encoding = None if "b" in mode else "utf-8"
+    if sys.platform == "win32":  # pragma: no cover - platform branch
+        return open(path, mode, encoding=encoding)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    return open(
+        path,
+        mode,
+        encoding=encoding,
+        opener=lambda file, flags: os.open(file, flags | nofollow, 0o600),
+    )
+
+
+@contextlib.contextmanager
+def open_exclusive(
+    lock_path: str | os.PathLike[str],
+    *,
+    mode: str = "a+b",
+    blocking: bool = True,
+) -> Iterator[IO[Any] | None]:
+    """Kilit dosyasini acar, ozel kilit alir ve open-flock yarisini dogrular.
+
+    Eszamanli bir supurucu ``open`` ile ``flock`` arasinda dosyayi unlink
+    ettiyse veya yol baska bir inode'a gectiyse dosyayi kapatip en fazla 5
+    deneme ile yeniden acar. Cikis sirasinda kilidi birakip dosyayi kapatir.
+    """
+    path = Path(lock_path)
+    max_attempts = 5
+    handle: IO[Any] | None = None
+    held = False
+    try:
+        for attempt in range(max_attempts):
+            current = _open_lock_nofollow(path, mode)
+            try:
+                if not acquire(current, blocking=blocking):
+                    current.close()
+                    break
+                fd_st = os.fstat(current.fileno())
+                path_st = os.lstat(path)
+            except FileNotFoundError:
+                _release(current)
+                current.close()
+                if attempt + 1 >= max_attempts:
+                    raise
+                continue
+            except BaseException:
+                _release(current)
+                current.close()
+                raise
+            if (path_st.st_ino, path_st.st_dev) == (fd_st.st_ino, fd_st.st_dev):
+                handle = current
+                held = True
+                break
+            _release(current)
+            current.close()
+        else:
+            raise TimeoutError("lock-inode-mismatch")
+
+        yield handle
+    finally:
+        if handle is not None:
+            try:
+                if held:
+                    _release(handle)
+            finally:
+                handle.close()
+
+
 def lock_path_for(path: str | os.PathLike[str]) -> Path:
     """Hedef dosya icin standart kilit yolunu (``<dosya>.lock``) dondurur."""
     target = Path(path)
@@ -142,6 +210,43 @@ def _try_sweep_lock(candidate: Path, cutoff: float, dry_run: bool) -> bool:
             _release(handle)
 
 
+def _maybe_sweep_candidate(candidate: Path, cutoff: float, dry_run: bool) -> bool:
+    try:
+        st = candidate.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_size != 0 or st.st_mtime > cutoff:
+        return False
+    return _try_sweep_lock(candidate, cutoff, dry_run)
+
+
+def sweep_dir_locks(
+    directory: str | os.PathLike[str],
+    older_than_seconds: float = 3600.0,
+    pattern: str = "*.lock",
+    dry_run: bool = False,
+) -> list[Path]:
+    """Tek bir dizindeki sahipsiz 0 baytlik kilit dosyalarini temizler.
+
+    Symlink ve dizinleri atlar; non-blocking flock, O_NOFOLLOW, S_ISREG,
+    st_size == 0, st_mtime <= cutoff ve (lstat.st_ino, lstat.st_dev) ==
+    (fstat.st_ino, fstat.st_dev) kontrollerini uygular.
+    """
+    if older_than_seconds < 0:
+        raise ValueError("older_than_seconds must be non-negative")
+    dir_path = Path(directory)
+    if dir_path.is_symlink() or not dir_path.is_dir():
+        return []
+    cutoff = time.time() - older_than_seconds
+    removed: list[Path] = []
+    for candidate in sorted(dir_path.glob(pattern)):
+        if _maybe_sweep_candidate(candidate, cutoff, dry_run):
+            removed.append(candidate)
+    return removed
+
+
 def sweep_stale_locks(
     root: str | os.PathLike[str],
     older_than_seconds: float = 3600.0,
@@ -172,14 +277,6 @@ def sweep_stale_locks(
             if not name.endswith(".lock"):
                 continue
             candidate = current / name
-            try:
-                st = candidate.lstat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if st.st_size != 0 or st.st_mtime > cutoff:
-                continue
-            if _try_sweep_lock(candidate, cutoff, dry_run):
+            if _maybe_sweep_candidate(candidate, cutoff, dry_run):
                 removed.append(candidate)
     return removed

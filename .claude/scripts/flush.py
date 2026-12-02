@@ -795,7 +795,7 @@ def _append_daily(
     provenance_line = f"\n<!-- ozet-kaynagi: {provenance} -->\n" if provenance else ""
     marker = f'<!-- capture-key: {capture_key} -->' if capture_key else ''
     session_head = re.compile(r"^### Oturum \((\d{2}):(\d{2})\)", re.MULTILINE)
-    with _portalock.lock_path_for(daily_path).open('a+b') as lock, _portalock.exclusive(lock):
+    with _portalock.open_exclusive(_portalock.lock_path_for(daily_path)):
         if daily_path.is_symlink():
             raise OSError('daily-symlink')
         content = daily_path.read_text(encoding='utf-8') if daily_path.exists() else ''
@@ -964,24 +964,22 @@ def _sweep_stale_hook_inputs(
     if not state_dir.exists():
         return
     current_absolute = current_input.absolute()
-    for pattern in ("hookin-*.json", "antigravity-turn-*.jsonl", "antigravity-start-*",
-                   "flush-*.lock", "transcripts/*.jsonl"):
+    for pattern in ("hookin-*.json", "antigravity-turn-*.jsonl", "antigravity-start-*.json",
+                   "transcripts/*.jsonl"):
         for candidate in state_dir.glob(pattern):
             if candidate.absolute() == current_absolute:
                 continue
-            if candidate.suffix == ".lock":
-                sibling = candidate.parent / (candidate.stem + ".json")
-                try:
-                    if sibling.exists() and (now_epoch - sibling.lstat().st_mtime) < STALE_HOOK_INPUT_SECONDS:
-                        continue
-                except OSError:
-                    pass
             try:
                 age = now_epoch - candidate.lstat().st_mtime
                 if age >= STALE_HOOK_INPUT_SECONDS:
                     candidate.unlink()
             except FileNotFoundError:
                 continue
+    _portalock.sweep_dir_locks(
+        state_dir,
+        older_than_seconds=STALE_HOOK_INPUT_SECONDS,
+        pattern="flush-*.lock",
+    )
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -1016,8 +1014,7 @@ def _flush_capture(args: argparse.Namespace, event_time: dt.datetime) -> int:
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock_path = _session_lock_path(STATE_DIR, session_id)
-    lock_handle = lock_path.open("a+", encoding="utf-8")
-    with lock_handle, _portalock.exclusive(lock_handle):
+    with _portalock.open_exclusive(lock_path, mode="a+"):
         turns = read_transcript(transcript_path)
         transcript, turn_count = format_turns(turns)
         capture = {'source_session_sha256': hashlib.sha256(session_id.encode()).hexdigest(),

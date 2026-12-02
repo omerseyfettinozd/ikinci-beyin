@@ -30,7 +30,7 @@ ARCHIVE_DIR_NAME = ARCHIVE_DIR.name
 # Directories to skip when scanning the vault
 SKIP_DIRS = frozenset({
     ".git", ".obsidian", ".claude", ".state", "__pycache__",
-    "node_modules", ".venv", "venv",
+    "node_modules", ".venv", "venv", ".makine", "Veri-Cek",
 })
 
 # Vault taramasinda gecilecek dizinler: SKIP_DIRS + arsiv.

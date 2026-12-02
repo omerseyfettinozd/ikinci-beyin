@@ -35,9 +35,10 @@ def _incelenen(yol: Path) -> set[str]:
         return set()
 
 
-def disa_aktar(kayit: Path, hedef: Path, parca_boyu: int = 450, incelendi: Path = INCELENDI) -> list[Path]:
+def disa_aktar(kayit: Path, hedef: Path, parca_boyu: int = 450, incelendi: Path | None = None,
+               yeniden: bool = False) -> list[Path]:
     d = json.loads(kayit.read_text(encoding="utf-8"))["records"]
-    eski = _incelenen(incelendi)
+    eski = set() if yeniden else _incelenen(incelendi or INCELENDI)
     acik = [r for r in d.values()
             if r.get("kind") in ("tasks", "loops") and not r.get("retired") and not r.get("checked")
             and r["id"] not in eski]
@@ -69,8 +70,10 @@ def _sonuclari_oku(sonuclar: list[Path]) -> tuple[dict[str, str], set[str]]:
     return neden, hepsi
 
 
-def uygula(kayit: Path, sonuclar: list[Path], kuru: bool = True, incelendi: Path = INCELENDI,
-           kilit: Path = KILIT) -> int:
+def uygula(kayit: Path, sonuclar: list[Path], kuru: bool = True, incelendi: Path | None = None,
+           kilit: Path | None = None) -> int:
+    incelendi = incelendi or INCELENDI
+    kilit = kilit or KILIT
     neden, hepsi = _sonuclari_oku(sonuclar)
     kilit.parent.mkdir(parents=True, exist_ok=True)
     with kilit.open("a+") as h, _portalock.exclusive(h):
@@ -95,13 +98,14 @@ def main(argv: list[str] | None = None) -> int:
     e = alt.add_parser("disa-aktar")
     e.add_argument("klasor", type=Path)
     e.add_argument("--boy", type=int, default=450)
+    e.add_argument("--yeniden", action="store_true", help="daha önce incelenenleri atlamadan tüm açık kayıtları dışa aktar")
     u = alt.add_parser("uygula")
     u.add_argument("sonuclar", type=Path, nargs="+")
     u.add_argument("--evet", action="store_true", help="gerçekten uygula (yoksa dry-run)")
     a = ap.parse_args(argv)
     kayit = mm.COMPANION / "Memory-Records.json"
     if a.komut == "disa-aktar":
-        yollar = disa_aktar(kayit, a.klasor, a.boy)
+        yollar = disa_aktar(kayit, a.klasor, a.boy, yeniden=a.yeniden)
         print(f"{len(yollar)} parça:", *yollar, sep="\n")
     else:
         n = uygula(kayit, a.sonuclar, kuru=not a.evet)

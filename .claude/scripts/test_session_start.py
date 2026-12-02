@@ -425,5 +425,123 @@ class YakalaNoticeTests(unittest.TestCase):
             self.assertNotIn("Yakala:", ctx)
 
 
+class PreferencesModeTests(unittest.TestCase):
+    def _prepare_vault(self, root: Path, mode_pref: dict | None = None) -> None:
+        comp = root / "🔮 850-Companion"
+        comp.mkdir(parents=True, exist_ok=True)
+        (comp / "Kurallar.md").write_text("- **kural:** Ortak test kurali.\n", encoding="utf-8")
+        (comp / "Scoped-Rules.md").write_text(
+            "## Rowl Engine\n- **kural:** Rowl kapsam kurali.\n", encoding="utf-8"
+        )
+        (comp / "Last-Session.md").write_text(
+            "## Son Oturum — 2026-12-01\nGecmis oturum icerigi.\n", encoding="utf-8"
+        )
+        hooks = root / ".claude" / "hooks"
+        scripts = root / ".claude" / "scripts"
+        state = scripts / ".state"
+        hooks.mkdir(parents=True, exist_ok=True)
+        state.mkdir(parents=True, exist_ok=True)
+        for name in ("lib.sh", "session-start.sh", "lib.ps1", "session-start.ps1"):
+            shutil.copy2(HOOKS / name, hooks / name)
+        shutil.copy2(SCRIPTS / "context_rules.py", scripts / "context_rules.py")
+        for name in ("flush.py", "memory_maintain.py"):
+            (scripts / name).write_text("pass\n", encoding="utf-8")
+        if mode_pref is not None:
+            (state / "preferences.json").write_text(json.dumps(mode_pref), encoding="utf-8")
+
+    def _run_sh_raw(self, root: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("BEYIN_INVOKED_BY", "BEYIN_CONTEXT_MODE", "AI_PROJECT", "PROJECT_NAME")}
+        env["CLAUDE_PROJECT_DIR"] = str(root)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(root / ".claude" / "hooks" / "session-start.sh")],
+            input='{"session_id":"pref-test"}',
+            text=True,
+            capture_output=True,
+            cwd=root,
+            env=env,
+            timeout=10,
+        )
+
+    def test_sh_preferences_modes_and_env_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self._prepare_vault(root, mode_pref=None)
+            # preferences.json yokken varsayilan minimal
+            p0 = self._run_sh_raw(root)
+            self.assertEqual(p0.returncode, 0, p0.stderr)
+            ctx0 = json.loads(p0.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Ortak test kurali.", ctx0)
+            self.assertNotIn("Gecmis oturum icerigi.", ctx0)
+
+            # normal -> resume + default_project aktarimi
+            (root / ".claude/scripts/.state/preferences.json").write_text(
+                json.dumps({"mode": "normal", "default_project": "rowl"}), encoding="utf-8"
+            )
+            p1 = self._run_sh_raw(root)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            ctx1 = json.loads(p1.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Gecmis oturum icerigi.", ctx1)
+            self.assertIn("Rowl kapsam kurali.", ctx1)
+
+            # BEYIN_CONTEXT_MODE acikca verilirse preferences.json'i ezer
+            p_ovr = self._run_sh_raw(root, {"BEYIN_CONTEXT_MODE": "minimal"})
+            ctx_ovr = json.loads(p_ovr.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertNotIn("Gecmis oturum icerigi.", ctx_ovr)
+
+            # ekonomik -> minimal
+            (root / ".claude/scripts/.state/preferences.json").write_text(
+                json.dumps({"mode": "ekonomik", "default_project": ""}), encoding="utf-8"
+            )
+            p2 = self._run_sh_raw(root)
+            ctx2 = json.loads(p2.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertNotIn("Gecmis oturum icerigi.", ctx2)
+            self.assertNotIn("Rowl kapsam kurali.", ctx2)
+
+            # manuel -> bos cikis, meter total == 0, needs_reflection tuketilmez
+            refl = root / ".claude/scripts/.state/needs_reflection.keep"
+            refl.write_text("unutma", encoding="utf-8")
+            (root / ".claude/scripts/.state/preferences.json").write_text(
+                json.dumps({"mode": "manuel"}), encoding="utf-8"
+            )
+            p3 = self._run_sh_raw(root)
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            self.assertEqual(p3.stdout.strip(), "")
+            meter = json.loads((root / ".claude/scripts/.state/injection-meter.json").read_text(encoding="utf-8"))
+            self.assertEqual(meter["total"], 0)
+            self.assertTrue(refl.exists())
+
+    def test_ps1_preferences_modes_when_pwsh_available(self):
+        pwsh = shutil.which("pwsh") or (str(Path.home() / ".local" / "pwsh" / "pwsh") if (Path.home() / ".local" / "pwsh" / "pwsh").is_file() else None)
+        if not pwsh:
+            self.skipTest("pwsh kurulu degil")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self._prepare_vault(root, mode_pref={"mode": "normal", "default_project": "rowl"})
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("BEYIN_INVOKED_BY", "BEYIN_CONTEXT_MODE", "AI_PROJECT", "PROJECT_NAME")}
+            env["CLAUDE_PROJECT_DIR"] = str(root)
+            p1 = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File", str(root / ".claude/hooks/session-start.ps1")],
+                input='{"session_id":"pref-ps1"}', text=True, capture_output=True, cwd=root, env=env, timeout=30,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            ctx1 = json.loads(p1.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Gecmis oturum icerigi.", ctx1)
+            self.assertIn("Rowl kapsam kurali.", ctx1)
+
+            (root / ".claude/scripts/.state/preferences.json").write_text(
+                json.dumps({"mode": "manuel"}), encoding="utf-8"
+            )
+            p2 = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File", str(root / ".claude/hooks/session-start.ps1")],
+                input='{"session_id":"pref-ps1"}', text=True, capture_output=True, cwd=root, env=env, timeout=30,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual(p2.stdout.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

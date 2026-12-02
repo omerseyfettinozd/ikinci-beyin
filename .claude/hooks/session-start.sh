@@ -21,8 +21,38 @@ if [ -n "$BEYIN_SESSION_KEY" ] && ! beyin_headless; then
   printf '%s\n' 0 > "$BEYIN_PROMPT_COUNT_FILE" 2>/dev/null || :
 fi
 
+BEYIN_PREFS_FILE="$BEYIN_STATE_DIR/preferences.json"
+if [ -f "$BEYIN_PREFS_FILE" ] && command -v python3 >/dev/null 2>&1; then
+  BEYIN_PREFS_OUT=$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    if isinstance(d, dict):
+        print(str(d.get("mode") or "").strip())
+        print(str(d.get("default_project") or "").strip())
+except Exception:
+    pass
+' "$BEYIN_PREFS_FILE" 2>/dev/null || :)
+  BEYIN_PREF_MODE=$(printf '%s\n' "$BEYIN_PREFS_OUT" | sed -n '1p')
+  BEYIN_PREF_PROJECT=$(printf '%s\n' "$BEYIN_PREFS_OUT" | sed -n '2p')
+  if [ -z "${BEYIN_CONTEXT_MODE:-}" ] && [ -n "$BEYIN_PREF_MODE" ]; then
+    case "$BEYIN_PREF_MODE" in
+      normal) BEYIN_CONTEXT_MODE="resume" ;;
+      ekonomik) BEYIN_CONTEXT_MODE="minimal" ;;
+      manuel) BEYIN_CONTEXT_MODE="manuel" ;;
+    esac
+  fi
+  if [ -z "${AI_PROJECT:-}" ] && [ -z "${PROJECT_NAME:-}" ] && [ -n "$BEYIN_PREF_PROJECT" ]; then
+    export AI_PROJECT="$BEYIN_PREF_PROJECT"
+  fi
+fi
+
 BEYIN_RESUME=0
+BEYIN_MANUAL=0
 [ "${BEYIN_CONTEXT_MODE:-minimal}" = resume ] && BEYIN_RESUME=1
+case "${BEYIN_CONTEXT_MODE:-minimal}" in
+  manuel|manual) BEYIN_MANUAL=1 ;;
+esac
 
 BEYIN_LAST_SESSION=""
 if [ "$BEYIN_RESUME" -eq 1 ] && [ -f "$BEYIN_MEMORY_DIR/Last-Session.md" ]; then
@@ -76,7 +106,7 @@ if [ "$BEYIN_RESUME" -eq 1 ] && [ -f "$BEYIN_MEMORY_DIR/Threads.md" ]; then
 fi
 
 BEYIN_RULES=""
-if [ -f "$BEYIN_MEMORY_DIR/Kurallar.md" ]; then
+if [ "$BEYIN_MANUAL" -eq 0 ] && [ -f "$BEYIN_MEMORY_DIR/Kurallar.md" ]; then
   # Common rules are always present; project rules require explicit selection.
   if command -v python3 >/dev/null 2>&1; then
     BEYIN_RULES=$(python3 "$BEYIN_PROJECT_DIR/.claude/scripts/context_rules.py" \
@@ -128,26 +158,28 @@ fi
 BEYIN_NL='
 '
 BEYIN_REFLECTION=""
-for BEYIN_REFLECTION_FILE in \
-  "$BEYIN_STATE_DIR/needs_reflection" \
-  "$BEYIN_STATE_DIR"/needs_reflection.*
-do
-  [ -f "$BEYIN_REFLECTION_FILE" ] || continue
-  BEYIN_REFLECTION_DETAIL=$(sed -n '1p' "$BEYIN_REFLECTION_FILE" 2>/dev/null || :)
-  if [ -n "$BEYIN_REFLECTION_DETAIL" ]; then
-    [ -n "$BEYIN_REFLECTION" ] && BEYIN_REFLECTION="${BEYIN_REFLECTION}${BEYIN_NL}"
-    BEYIN_REFLECTION="${BEYIN_REFLECTION}Önceki oturum hafıza güncellemeden bitti: ${BEYIN_REFLECTION_DETAIL}. Anlamlı bir şey olduysa 🔮 850-Companion dosyalarını güncelle."
-  fi
-  rm -f "$BEYIN_REFLECTION_FILE" 2>/dev/null || :
-done
+if [ "$BEYIN_MANUAL" -eq 0 ]; then
+  for BEYIN_REFLECTION_FILE in \
+    "$BEYIN_STATE_DIR/needs_reflection" \
+    "$BEYIN_STATE_DIR"/needs_reflection.*
+  do
+    [ -f "$BEYIN_REFLECTION_FILE" ] || continue
+    BEYIN_REFLECTION_DETAIL=$(sed -n '1p' "$BEYIN_REFLECTION_FILE" 2>/dev/null || :)
+    if [ -n "$BEYIN_REFLECTION_DETAIL" ]; then
+      [ -n "$BEYIN_REFLECTION" ] && BEYIN_REFLECTION="${BEYIN_REFLECTION}${BEYIN_NL}"
+      BEYIN_REFLECTION="${BEYIN_REFLECTION}Önceki oturum hafıza güncellemeden bitti: ${BEYIN_REFLECTION_DETAIL}. Anlamlı bir şey olduysa 🔮 850-Companion dosyalarını güncelle."
+    fi
+    rm -f "$BEYIN_REFLECTION_FILE" 2>/dev/null || :
+  done
 
-# Yakala (Super+Shift+B) kartlari: yalniz sayi; icerik untrusted, enjekte edilmez.
-BEYIN_YAKALA_DIR="$BEYIN_PROJECT_DIR/📥 000-Inbox/Yakala"
-if [ -d "$BEYIN_YAKALA_DIR" ]; then
-  BEYIN_YAKALA_N=$(grep -l -m1 '^durum: bekliyor$' "$BEYIN_YAKALA_DIR"/*.md 2>/dev/null | wc -l)
-  if [ "${BEYIN_YAKALA_N:-0}" -gt 0 ]; then
-    [ -n "$BEYIN_REFLECTION" ] && BEYIN_REFLECTION="${BEYIN_REFLECTION}${BEYIN_NL}"
-    BEYIN_REFLECTION="${BEYIN_REFLECTION}Yakala: ${BEYIN_YAKALA_N} kart bekliyor (📥 000-Inbox/Yakala). Kullanıcı isterse yakala-isle skill'i ile işle; kendiliğinden işleme."
+  # Yakala (Super+Shift+B) kartlari: yalniz sayi; icerik untrusted, enjekte edilmez.
+  BEYIN_YAKALA_DIR="$BEYIN_PROJECT_DIR/📥 000-Inbox/Yakala"
+  if [ -d "$BEYIN_YAKALA_DIR" ]; then
+    BEYIN_YAKALA_N=$(grep -l -m1 '^durum: bekliyor$' "$BEYIN_YAKALA_DIR"/*.md 2>/dev/null | wc -l)
+    if [ "${BEYIN_YAKALA_N:-0}" -gt 0 ]; then
+      [ -n "$BEYIN_REFLECTION" ] && BEYIN_REFLECTION="${BEYIN_REFLECTION}${BEYIN_NL}"
+      BEYIN_REFLECTION="${BEYIN_REFLECTION}Yakala: ${BEYIN_YAKALA_N} kart bekliyor (📥 000-Inbox/Yakala). Kullanıcı isterse yakala-isle skill'i ile işle; kendiliğinden işleme."
+    fi
   fi
 fi
 
@@ -206,6 +238,10 @@ BEYIN_TRUNCATION_NOTE='[not: indeks kırpıldı, beyin-doktor çalıştır]'
 BEYIN_CAP_DIAGNOSTIC='Beyin uyarısı: Oturum başlangıç bağlamı 16.000 karakter sınırına sığmadı. Bölüm limitlerini kontrol etmek için beyin-doktor çalıştır.'
 
 beyin_build_context() {
+  if [ "$BEYIN_MANUAL" -eq 1 ]; then
+    BEYIN_CONTEXT=""
+    return 0
+  fi
   BEYIN_CONTEXT=""
   [ -n "$BEYIN_REFLECTION" ] && BEYIN_CONTEXT="${BEYIN_CONTEXT}${BEYIN_REFLECTION}${BEYIN_NL}${BEYIN_NL}"
   [ -n "$BEYIN_LAST_SESSION" ] && BEYIN_CONTEXT="${BEYIN_CONTEXT}[Hafıza: Son Oturum]${BEYIN_NL}${BEYIN_LAST_SESSION}${BEYIN_NL}${BEYIN_NL}"

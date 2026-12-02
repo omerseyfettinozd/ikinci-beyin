@@ -9,9 +9,10 @@ Kuyruk maddeleri oturum özetlerinden makineyle çıkarılır; ajan oturumların
 
 ## Akış
 
-1. Dışa aktar (daha önce incelenenler atlanır):
+1. Dışa aktar (daha önce incelenenler atlanır; tüm açık kayıtları yeniden taramak için `--yeniden` ekle):
    ```bash
    python3 .claude/scripts/ruya.py disa-aktar <scratchpad>/ruya
+   python3 .claude/scripts/ruya.py disa-aktar --yeniden <scratchpad>/ruya
    ```
 2. Her `parcaN.jsonl` için bir ajan (Gemini 4 Hydrogen; kota yoksa Claude Haiku alt ajanı) `siniflandirma.md` talimatıyla `sonucN.json` yazar. Parçalar bağımsızdır, paralel çalıştır.
 3. Kontrol et: her sonuçtan kategori başına birkaç örneği metniyle aç; tüm id'lerin girdide olduğunu doğrula. Tutarsızsa o parçayı yeniden yaptır.

@@ -104,17 +104,23 @@ class TestFlush(unittest.TestCase):
             stale_hook.write_text("{}", encoding="utf-8")
             os.utime(stale_hook, (old, old))
             stale_lock = state / "flush-old.lock"
-            stale_lock.write_text("x", encoding="utf-8")
+            stale_lock.write_bytes(b"")
             os.utime(stale_lock, (old, old))
             stale_start = state / "antigravity-start-old.json"
             stale_start.write_text("{}", encoding="utf-8")
             os.utime(stale_start, (old, old))
+            start_lock = state / "antigravity-start-old.json.lock"
+            start_lock.write_bytes(b"")
+            os.utime(start_lock, (old, old))
             stale_turn = state / "antigravity-turn-old.jsonl"
             stale_turn.write_text("{}\n", encoding="utf-8")
             os.utime(stale_turn, (old, old))
             fresh_lock = state / "flush-fresh.lock"
-            fresh_lock.write_text("x", encoding="utf-8")
+            fresh_lock.write_bytes(b"")
             os.utime(fresh_lock, (fresh, fresh))
+            held_lock = state / "flush-held.lock"
+            held_lock.write_bytes(b"")
+            os.utime(held_lock, (old, old))
             sibling_lock = state / "flush-sib.lock"
             sibling_json = state / "flush-sib.json"
             sibling_lock.write_text("x", encoding="utf-8")
@@ -122,13 +128,17 @@ class TestFlush(unittest.TestCase):
             os.utime(sibling_lock, (old, old))
             os.utime(sibling_json, (fresh, fresh))
             os.utime(current, (old, old))
-            _sweep_stale_hook_inputs(state, current, now)
+            import _portalock
+            with held_lock.open("a+b") as lock_handle, _portalock.exclusive(lock_handle):
+                _sweep_stale_hook_inputs(state, current, now)
             self.assertTrue(current.exists())
             self.assertFalse(stale_hook.exists())
             self.assertFalse(stale_lock.exists())
             self.assertFalse(stale_start.exists())
+            self.assertTrue(start_lock.exists(), ".json.lock dosyasi antigravity-start-*.json ile silinmemeli")
             self.assertFalse(stale_turn.exists())
             self.assertTrue(fresh_lock.exists())
+            self.assertTrue(held_lock.exists(), "tutulan flush-*.lock silinmemeli")
             self.assertTrue(sibling_lock.exists())
 
     def test_sweep_removes_stale_exported_transcripts(self):

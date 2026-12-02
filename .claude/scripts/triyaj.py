@@ -24,6 +24,7 @@ VAULT = Path(__file__).resolve().parents[2]
 COMPANION = VAULT / "🔮 850-Companion"
 PROJELER = VAULT / "300-Projects"
 YAKALA = VAULT / "📥 000-Inbox" / "Yakala"
+STATE = Path(__file__).resolve().parent / ".state"
 
 ISARET = re.compile(r"(Sırada|sırada|bekliyor|Açık:|açık iş|denenmedi|kullanıcı(?:nın)? karar|gerekiyor|itilmedi|push yok)")
 CUMLE = re.compile(r"(?<=[.!?])\s+")
@@ -200,6 +201,20 @@ def yakala_bekleyen() -> int:
     return n
 
 
+def devir_uyarilari(state: Path | None = None, n: int = 3) -> list[dict]:
+    import receipt
+    uyarilar: list[dict] = []
+    for m in receipt.son(state if state is not None else STATE, n):
+        eksik = receipt.devir_eksik(m)
+        if eksik:
+            uyarilar.append({
+                "anahtar": str(m.get("anahtar") or "")[:8],
+                "bitis": str(m.get("bitis") or ""),
+                "notlar": eksik,
+            })
+    return uyarilar
+
+
 def topla(kokler: list[Path] | None = None) -> dict:
     simdi = dt.datetime.now().timestamp()
     if kokler is None:
@@ -215,6 +230,7 @@ def topla(kokler: list[Path] | None = None) -> dict:
         "son_notlar": son_notlar(simdi),
         "kuyruk": kuyruk(dt.date.today()),
         "yakala_bekleyen": yakala_bekleyen(),
+        "devir_eksikleri": devir_uyarilari(),
     }
 
 
@@ -233,6 +249,15 @@ def md(v: dict) -> str:
             s.append(f"- **{d['ad']}** ({d['dal']}): " + ", ".join(parca))
     else:
         s.append("- yok")
+    devir_eksikleri = v.get("devir_eksikleri") or []
+    if devir_eksikleri:
+        s += ["", "## Devir uyarıları (Last-Session eksik)"]
+        for u in devir_eksikleri:
+            tarih = u["bitis"][:16].replace("T", " ") if u.get("bitis") else "?"
+            s.append(
+                f"- DİKKAT: oturum {u.get('anahtar', '?')} ({tarih}) — "
+                f"proje notu değişti ama Last-Session.md yazılmadı: {', '.join(u.get('notlar', []))}"
+            )
     s += ["", "## Son hareketli depolar"]
     for d in [d for d in v["depolar"] if d["son_commit_gun"] is not None][:8]:
         s.append(f"- {d['ad']}: {d['son_commit_gun']} gün önce — {d['son_commit']}")

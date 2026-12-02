@@ -934,6 +934,46 @@ class MaintenanceTests(unittest.TestCase):
                 json.dumps({'ts': recent, 'archive': 'b.zip', 'files': 1, 'ok': True}), encoding='utf-8')
             self.assertFalse(memory.should_refresh_restore_proof(state))
 
+    def test_should_refresh_restore_proof_detects_new_archive_or_sha_mismatch(self):
+        import hashlib
+        import os
+        import zipfile
+        now = dt.datetime.now().astimezone()
+        fresh = (now - dt.timedelta(days=1)).isoformat(timespec='seconds')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'vault'
+            state = root / '.claude' / 'scripts' / '.state'
+            state.mkdir(parents=True)
+            backup_dir = root.parent / 'second-brain-backups'
+            backup_dir.mkdir()
+            older = backup_dir / 'brain-20261101-210000-old.zip'
+            newer = backup_dir / 'brain-20261201-210000-new.zip'
+            for path, payload in ((older, b'old'), (newer, b'new')):
+                with zipfile.ZipFile(path, 'w') as zf:
+                    zf.writestr('files/a.md', payload)
+            now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+            os.utime(older, (now_ts - 7200, now_ts - 7200))
+            os.utime(newer, (now_ts - 3600, now_ts - 3600))
+            newer_sha = hashlib.sha256(newer.read_bytes()).hexdigest()
+
+            (state / 'restore-test.json').write_text(
+                json.dumps({'ts': fresh, 'archive': older.name,
+                            'archive_sha256': hashlib.sha256(older.read_bytes()).hexdigest(),
+                            'files': 1, 'ok': True}), encoding='utf-8')
+            self.assertTrue(memory.should_refresh_restore_proof(state))
+
+            (state / 'restore-test.json').write_text(
+                json.dumps({'ts': fresh, 'archive': newer.name,
+                            'archive_sha256': '0' * 64,
+                            'files': 1, 'ok': True}), encoding='utf-8')
+            self.assertTrue(memory.should_refresh_restore_proof(state))
+
+            (state / 'restore-test.json').write_text(
+                json.dumps({'ts': fresh, 'archive': newer.name,
+                            'archive_sha256': newer_sha,
+                            'files': 1, 'ok': True}), encoding='utf-8')
+            self.assertFalse(memory.should_refresh_restore_proof(state))
+
     def test_maintain_auto_proof_does_not_fail_without_backups(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1109,6 +1149,25 @@ class ScoreGateTests(unittest.TestCase):
                 'bozuk json', encoding='utf-8')
             self.assertTrue(memory.should_score(root / '.claude' / 'scripts' / '.state'))
 
+    def test_newer_test_acceptance_triggers_rescore_before_7_days(self):
+        now = dt.datetime.now().astimezone()
+        score_ts = (now - dt.timedelta(hours=2)).isoformat()
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._state(folder, {'generated': score_ts})
+            state = root / '.claude' / 'scripts' / '.state'
+            acc_path = state / 'test-acceptance.json'
+            acc_path.write_text(json.dumps({
+                'generated': (now - dt.timedelta(hours=3)).isoformat(),
+            }), encoding='utf-8')
+            self.assertFalse(memory.should_score(state))
+
+            newer_utc = (now - dt.timedelta(hours=1)).astimezone(dt.timezone.utc).isoformat()
+            acc_path.write_text(json.dumps({'generated': newer_utc}), encoding='utf-8')
+            self.assertTrue(memory.should_score(state))
+
+            acc_path.write_text('bozuk json', encoding='utf-8')
+            self.assertFalse(memory.should_score(state))
+
     def test_maintenance_writes_score_row_even_without_rescore(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1255,7 +1314,8 @@ class BackupHealthTests(unittest.TestCase):
         root = Path('/fixture-vault')
         cases = [({}, '🟢'), ({'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '1'}, '🔴'),
                  ({'Result': 'timeout'}, '🔴'), ({'ExecMainStatus': '1'}, '🔴'),
-                 ({'ActiveState': 'active'}, '🟡'), ({'ExecMainStartTimestampMonotonic': '0'}, '🟡'),
+                 ({'ActiveState': 'active'}, '🟡'), ({'ExecMainStartTimestampMonotonic': '0'}, '🟢'),
+                 ({'ExecMainStartTimestampMonotonic': '0', 'Result': '', 'ExecMainStatus': '-1'}, '🟡'),
                  ({'Result': ''}, '🟡'), ({'Result': 'unrecognized'}, '🟡'),
                  ({'ExecMainStatus': 'malformed'}, '🟡'), ({'LoadState': 'not-found'}, '🟡'),
                  ({'WorkingDirectory': '/another-vault', 'ActiveState': 'failed'}, '🟡'),
@@ -1380,6 +1440,76 @@ class BackupHealthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             _, panel = self.panel(folder, restore_archive='same', restore_sha=None)
             self.assertIn('| Kuru-restore | 🟡 | kuru-restore arşiv SHA kanıtı yok', panel)
+
+    def test_reboot_monotonic_zero_with_success_or_fresh_archive(self):
+        import os
+        import zipfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'vault'
+            root.mkdir()
+            backup_dir = root.parent / 'second-brain-backups'
+            backup_dir.mkdir()
+            archive_dt = dt.datetime.now() - dt.timedelta(hours=5)
+            archive = backup_dir / archive_dt.strftime('brain-%Y%m%d-%H%M%S-boot.zip')
+            with zipfile.ZipFile(archive, 'w') as zf:
+                zf.writestr('files/note.md', b'x')
+            stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).timestamp()
+            os.utime(archive, (stamp, stamp))
+
+            for changes, expected_icon in (
+                ({'ExecMainStartTimestampMonotonic': '0', 'Result': 'success', 'ExecMainStatus': '0'}, '🟢'),
+                ({'ExecMainStartTimestampMonotonic': '0', 'Result': '', 'ExecMainStatus': '-1'}, '🟢'),
+                ({'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '1'}, '🔴'),
+            ):
+                with self.subTest(changes=changes), \
+                        patch.object(memory.shutil, 'which', return_value='/bin/systemctl'), \
+                        patch.object(memory.subprocess, 'run', return_value=self.service_output(root, **changes)):
+                    icon, detail = memory.backup_service_health(root)
+                    self.assertEqual(icon, expected_icon)
+                    if expected_icon == '🟢':
+                        self.assertIn(archive.name, detail)
+                        self.assertIn('saat', detail)
+
+            stale_dt = dt.datetime.now() - dt.timedelta(hours=40)
+            stale_archive = backup_dir / stale_dt.strftime('brain-%Y%m%d-%H%M%S-old.zip')
+            archive.rename(stale_archive)
+            stale_stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=40)).timestamp()
+            os.utime(stale_archive, (stale_stamp, stale_stamp))
+            with patch.object(memory.shutil, 'which', return_value='/bin/systemctl'), \
+                    patch.object(memory.subprocess, 'run', return_value=self.service_output(
+                        root, ExecMainStartTimestampMonotonic='0', Result='', ExecMainStatus='-1')):
+                self.assertEqual(memory.backup_service_health(root)[0], '🟡')
+
+    def test_publish_health_includes_uzak_yedek_row_when_present(self):
+        now = dt.datetime.now().astimezone()
+        cases = [
+            (None, None),
+            ({'zaman': (now - dt.timedelta(hours=2)).isoformat(timespec='seconds'),
+              'durum': 'ok', 'ayrinti': 'deadbeef'}, '| Uzak yedek | 🟢 |'),
+            ({'zaman': (now - dt.timedelta(hours=72)).isoformat(timespec='seconds'),
+              'durum': 'ok', 'ayrinti': 'deadbeef'}, '| Uzak yedek | 🟡 |'),
+            ({'zaman': (now - dt.timedelta(hours=1)).isoformat(timespec='seconds'),
+              'durum': 'push-hatasi', 'ayrinti': 'deadbeef'}, '| Uzak yedek | 🔴 |'),
+            ({'zaman': (now - dt.timedelta(hours=1)).isoformat(timespec='seconds'),
+              'durum': 'sir-supheli', 'ayrinti': 'secret.txt'}, '| Uzak yedek | 🔴 |'),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder) / 'vault'
+                (root / '🎯 100-Command-Center').mkdir(parents=True)
+                state = root / '.claude/scripts/.state'
+                state.mkdir(parents=True)
+                if payload is not None:
+                    (state / 'uzak-yedek.json').write_text(json.dumps(payload), encoding='utf-8')
+                with patch.multiple(memory, VAULT=root, DAILY=root / 'daily', SCORE_STATE_PATH=state / 'score-state.json'), \
+                        patch.object(memory, 'check_remote_sync', return_value={'status': 'unknown'}), \
+                        patch.object(memory.shutil, 'which', return_value=None):
+                    memory.publish_health(state, {'status': 'ok', 'last_attempt': now.isoformat(timespec='seconds')})
+                panel = (root / '🎯 100-Command-Center/Automation-Health.md').read_text(encoding='utf-8')
+                if expected is None:
+                    self.assertNotIn('| Uzak yedek |', panel)
+                else:
+                    self.assertIn(expected, panel)
 
 
 class RetireRecordsTests(unittest.TestCase):
@@ -1731,6 +1861,71 @@ class ReviewFixTests(unittest.TestCase):
             record = json.loads(path.read_text(encoding="utf-8"))["records"]["r1"]
             self.assertNotIn("superseded_by", record)
             self.assertNotIn("retired", record)
+
+
+class ApprovalQuestionExtendedTests(unittest.TestCase):
+    def test_expanded_approval_and_truncated_meta_patterns(self):
+        yes = [
+            "Kullanıcı, snowdesk-win projesinin mevcut çıktısını kabul ediyor ve bu klasörü aktif çalışma alanı olarak seçmeyi istiyor mu?",
+            "Değişikliklerin kabul edilmesi için kullanıcı onayı gerekiyor mu?",
+            "Tarama sonucunda uyumsuz çıkan modlar için nasıl bir yol izlenecek, bu veride karar verilmemiş.",
+            "Sonraki aşamaya geçiş kullanıcı onayına bağlı mı?",
+            "Kullanıcı onay verirse paket güncellensin mi?",
+            "Kullanıcı, ajanın önerdiği 6 maddelik revizyon...",
+            "Ajanın önerdiği mimari değişiklikler kullanıcı tarafından doğrulanıp...",
+            "Çıktıların kullanıcı onayı ile kabul ed…",
+        ]
+        no = [
+            "Kapı 1 çıktıları onaylandığında Kapı 2 aşamasına geçilecek mi?",
+            "core/service üzerine çalışma anı Location güncelleme yöntemi eklenmesi gerekiyor mu?",
+            "Dosya yolu ... dizinine mi yazılacak?",
+            "Hangi modla başlanacak?",
+            "stats.overview yöntemindeki sinceMs parametresinin işlevsel olması için ileride store.Overview imzası güncellenecek mi?",
+        ]
+        for text in yes:
+            with self.subTest(expected=True, text=text):
+                self.assertTrue(memory.is_approval_question(text))
+        for text in no:
+            with self.subTest(expected=False, text=text):
+                self.assertFalse(memory.is_approval_question(text))
+
+
+class AutoCleanHookTests(unittest.TestCase):
+    def test_maybe_auto_clean_runs_once_per_day_and_respects_dry_run(self):
+        import os as _os
+        import time as _time
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = root / ".claude" / "scripts" / ".state"
+            state.mkdir(parents=True)
+            stale = state / "session_start_time.old"
+            stale.write_text("1", encoding="utf-8")
+            old_ts = _time.time() - (2 * 86400)
+            _os.utime(stale, (old_ts, old_ts))
+
+            # dry_run=True damgaya ve dosyaya dokunmamali
+            self.assertTrue(memory.maybe_auto_clean(root, state, dry_run=True))
+            self.assertTrue(stale.exists())
+            self.assertFalse((state / "last-auto-clean").exists())
+
+            # Ilk gercek calismada temizler ve damgayi yazar
+            self.assertTrue(memory.maybe_auto_clean(root, state, dry_run=False))
+            self.assertFalse(stale.exists())
+            stamp = state / "last-auto-clean"
+            self.assertTrue(stamp.is_file())
+
+            # Ayni gun icinde tekrar calismaz
+            stale2 = state / "session_start_time.new"
+            stale2.write_text("1", encoding="utf-8")
+            _os.utime(stale2, (old_ts, old_ts))
+            self.assertFalse(memory.maybe_auto_clean(root, state, dry_run=False))
+            self.assertTrue(stale2.exists())
+
+            # Damga >= 24 saat eski olunca tekrar calisir
+            _os.utime(stamp, (old_ts, old_ts))
+            self.assertTrue(memory.maybe_auto_clean(root, state, dry_run=False))
+            self.assertFalse(stale2.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

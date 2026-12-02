@@ -52,21 +52,36 @@ class EchoCleanTests(unittest.TestCase):
             # .state kokundeki dosyalari hazirla
             flush_old = self._make_file(state / "flush-old.json", 4 * 86400, b"{}")
             flush_fresh = self._make_file(state / "flush-fresh.json", 2 * 86400, b"{}")
-            start_old = self._make_file(state / "session_start_time.abc", 8 * 86400, b"1")
-            start_fresh = self._make_file(state / "session_start_time.def", 5 * 86400, b"1")
-            prompt_old = self._make_file(state / "prompt_count.abc", 8 * 86400, b"3")
-            prompt_fresh = self._make_file(state / "prompt_count.def", 5 * 86400, b"3")
-            ag_old = self._make_file(state / "antigravity-conv1.json", 8 * 86400, b"{}")
-            ag_start_old = self._make_file(state / "antigravity-start-conv1.json", 8 * 86400, b"{}")
-            ag_fresh = self._make_file(state / "antigravity-conv2.json", 5 * 86400, b"{}")
+            start_old = self._make_file(state / "session_start_time.abc", 2 * 86400, b"1")
+            start_fresh = self._make_file(state / "session_start_time.def", 12 * 3600, b"1")
+            head_old = self._make_file(state / "session_start_head.abc", 2 * 86400, b"deadbeef\n")
+            head_fresh = self._make_file(state / "session_start_head.def", 12 * 3600, b"cafebabe\n")
+            prompt_old = self._make_file(state / "prompt_count.abc", 2 * 86400, b"3")
+            prompt_fresh = self._make_file(state / "prompt_count.def", 12 * 3600, b"3")
+            refl_old = self._make_file(state / "needs_reflection.abc", 2 * 86400, b"not")
+            refl_fresh = self._make_file(state / "needs_reflection.def", 12 * 3600, b"not")
+            ag_old = self._make_file(state / "antigravity-conv1.json", 4 * 86400, b"{}")
+            ag_start_old = self._make_file(state / "antigravity-start-conv1.json", 4 * 86400, b"{}")
+            ag_fresh = self._make_file(state / "antigravity-conv2.json", 2 * 86400, b"{}")
+            ag_start_fresh = self._make_file(state / "antigravity-start-conv2.json", 2 * 86400, b"{}")
             health_old = self._make_file(state / "health.json", 30 * 86400, b"{}")
             nested_state = self._make_file(state / "sub" / "session_start_time.nested", 30 * 86400, b"1")
 
-            # Shell kilit dizini (.lock biten dizin) cokmemeli ve silinmemeli
-            prompt_dir_lock = state / "prompt_count.abc.lock"
-            prompt_dir_lock.mkdir(parents=True)
-            old_stamp = time.time() - (8 * 86400)
-            os.utime(prompt_dir_lock, (old_stamp, old_stamp))
+            # Bos prompt_count.*.lock dizini (>24 sa) rmdir ile temizlenmeli;
+            # icinde dosya olan veya baska *.lock dizini korunmali.
+            prompt_dir_empty = state / "prompt_count.abc.lock"
+            prompt_dir_empty.mkdir(parents=True)
+            old_stamp = time.time() - (2 * 86400)
+            os.utime(prompt_dir_empty, (old_stamp, old_stamp))
+
+            prompt_dir_nonempty = state / "prompt_count.busy.lock"
+            prompt_dir_nonempty.mkdir(parents=True)
+            (prompt_dir_nonempty / "holder").write_text("1", encoding="utf-8")
+            os.utime(prompt_dir_nonempty, (old_stamp, old_stamp))
+
+            other_dir_lock = state / "other.lock"
+            other_dir_lock.mkdir(parents=True)
+            os.utime(other_dir_lock, (old_stamp, old_stamp))
 
             with held_lock.open("a+b") as handle, _portalock.exclusive(handle):
                 # dry-run hicbir seyi silmemeli
@@ -76,9 +91,24 @@ class EchoCleanTests(unittest.TestCase):
 
                 self.assertEqual(set(dry_summary["locks"]), {old_state_lock, old_daily_lock})
                 self.assertEqual(dry_summary["flush_dumps"], 1)
-                self.assertEqual(dry_summary["state_files"], 4)
-                self.assertIn("Would delete: 2 orphaned locks, 1 stale flush dumps, 4 stale state files.", buf_dry.getvalue())
-                for p in (old_daily_lock, old_state_lock, flush_old, start_old, prompt_old, ag_old, ag_start_old):
+                self.assertEqual(dry_summary["state_files"], 6)
+                self.assertEqual(dry_summary["lock_dirs"], 1)
+                self.assertIn(
+                    "Would delete: 2 orphaned locks, 1 stale flush dumps, 6 stale state files, 1 stale lock dirs.",
+                    buf_dry.getvalue(),
+                )
+                for p in (
+                    old_daily_lock,
+                    old_state_lock,
+                    flush_old,
+                    start_old,
+                    head_old,
+                    prompt_old,
+                    refl_old,
+                    ag_old,
+                    ag_start_old,
+                    prompt_dir_empty,
+                ):
                     self.assertTrue(p.exists(), f"dry-run silmemeliydi: {p}")
 
                 # gercek temizlik
@@ -89,10 +119,25 @@ class EchoCleanTests(unittest.TestCase):
 
             self.assertEqual(set(real_summary["locks"]), {old_state_lock, old_daily_lock})
             self.assertEqual(real_summary["flush_dumps"], 1)
-            self.assertEqual(real_summary["state_files"], 4)
-            self.assertIn("Deleted: 2 orphaned locks, 1 stale flush dumps, 4 stale state files.", buf_real.getvalue())
+            self.assertEqual(real_summary["state_files"], 6)
+            self.assertEqual(real_summary["lock_dirs"], 1)
+            self.assertIn(
+                "Deleted: 2 orphaned locks, 1 stale flush dumps, 6 stale state files, 1 stale lock dirs.",
+                buf_real.getvalue(),
+            )
 
-            for deleted in (old_daily_lock, old_state_lock, flush_old, start_old, prompt_old, ag_old, ag_start_old):
+            for deleted in (
+                old_daily_lock,
+                old_state_lock,
+                flush_old,
+                start_old,
+                head_old,
+                prompt_old,
+                refl_old,
+                ag_old,
+                ag_start_old,
+                prompt_dir_empty,
+            ):
                 self.assertFalse(deleted.exists(), f"silinmeliydi: {deleted}")
 
             for kept in (
@@ -103,11 +148,15 @@ class EchoCleanTests(unittest.TestCase):
                 wt_lock,
                 flush_fresh,
                 start_fresh,
+                head_fresh,
                 prompt_fresh,
+                refl_fresh,
                 ag_fresh,
+                ag_start_fresh,
                 health_old,
                 nested_state,
-                prompt_dir_lock,
+                prompt_dir_nonempty,
+                other_dir_lock,
             ):
                 self.assertTrue(kept.exists(), f"korunmaliydi: {kept}")
 
@@ -259,6 +308,76 @@ class EchoQueueUnretireTests(unittest.TestCase):
         review = memory_maintain.build_review([], [], [], [], {"karantina": []}, False, "test")
         self.assertIn('echo.py queue unretire "<metin>"', review)
 
+
+class EchoModDoctorTriyajTests(unittest.TestCase):
+    def test_mod_defaults_without_creating_file_then_persists_and_clears_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / ".state"
+            out = io.StringIO()
+            with patch.object(echo, "STATE_DIR", state):
+                with redirect_stdout(out):
+                    echo.main(["mod"])
+                self.assertFalse((state / "preferences.json").exists())
+                self.assertIn("ekonomik -> minimal", out.getvalue())
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    echo.main(["mod", "normal", "--proje", "rowl"])
+                prefs = json.loads((state / "preferences.json").read_text(encoding="utf-8"))
+                self.assertEqual(prefs, {"mode": "normal", "default_project": "rowl"})
+                self.assertIn("normal -> resume", out.getvalue())
+                self.assertIn("rowl", out.getvalue())
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    echo.main(["mod", "--proje-temizle"])
+                prefs2 = json.loads((state / "preferences.json").read_text(encoding="utf-8"))
+                self.assertEqual(prefs2, {"mode": "normal", "default_project": ""})
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    echo.main(["mod", "manuel"])
+                prefs3 = json.loads((state / "preferences.json").read_text(encoding="utf-8"))
+                self.assertEqual(prefs3["mode"], "manuel")
+
+    def test_doctor_reports_mode_queues_yakala_and_last_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            comp = root / "🔮 850-Companion"
+            comp.mkdir(parents=True)
+            for fname in ("Core.md", "Kurallar.md", "Last-Session.md", "Threads.md"):
+                (comp / fname).write_text("# x\n", encoding="utf-8")
+            (comp / "Action-Queue.md").write_text("- [ ] Gorev 1\n- [ ] Gorev 2\n- [x] Bitti\n", encoding="utf-8")
+            (comp / "Open-Loops.md").write_text("- [ ] Soru 1\n", encoding="utf-8")
+            yakala = root / "📥 000-Inbox" / "Yakala"
+            yakala.mkdir(parents=True)
+            (yakala / "k1.md").write_text("---\ndurum: bekliyor\n---\n", encoding="utf-8")
+            (yakala / "k2.md").write_text("---\ndurum: islendi\n---\n", encoding="utf-8")
+
+            state = root / ".claude" / "scripts" / ".state"
+            echo.save_preferences({"mode": "normal", "default_project": "second-brain"}, state_dir=state)
+            receipt_dir = state / "receipts" / "2026-12-02"
+            receipt_dir.mkdir(parents=True)
+            (receipt_dir / "120000-abcd1234.json").write_text(
+                json.dumps({"anahtar": "abcd1234", "bitis": "2026-12-02T12:00:00+03:00"}),
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            with patch.multiple(echo, VAULT_ROOT=root, STATE_DIR=state, COMPANION_DIR=comp, SCRIPTS_DIR=SCRIPTS):
+                with redirect_stdout(out):
+                    echo.run_doctor()
+            text = out.getvalue()
+            self.assertIn("normal", text)
+            self.assertIn("second-brain", text)
+            self.assertIn("2 görev, 1 açık soru", text)
+            self.assertIn("1 kart", text)
+            self.assertIn("2026-12-02T12:00:00+03:00", text)
+
+    def test_triyaj_subcommand_delegates_to_triyaj_main(self):
+        with patch("triyaj.main", return_value=0) as mock_main:
+            echo.main(["triyaj", "--json"])
+            mock_main.assert_called_once_with(["--json"])
 
 
 if __name__ == "__main__":
