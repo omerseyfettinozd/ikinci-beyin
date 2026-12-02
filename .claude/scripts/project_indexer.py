@@ -30,7 +30,7 @@ SUPPORTED_EXTENSIONS = {
     ".py",
     ".rs",
     ".go",
-    ".js", ".ts", ".jsx", ".tsx",
+    ".js", ".ts", ".jsx", ".tsx", ".svelte",
     ".lua",
     ".java", ".kt", ".kts", ".swift",
     ".rb", ".php", ".scala", ".dart", ".zig", ".sql",
@@ -84,7 +84,7 @@ def detect_language(ext: str) -> str:
         return "rust"
     if ext == ".go":
         return "go"
-    if ext in {".ts", ".tsx", ".js", ".jsx"}:
+    if ext in {".ts", ".tsx", ".js", ".jsx", ".svelte"}:
         return "ts"
     if ext == ".lua":
         return "lua"

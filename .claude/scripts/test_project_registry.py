@@ -215,5 +215,16 @@ class ProjectRoutingTests(unittest.TestCase):
         self.assertNotIn('result', result['code_graph'])
         self.assertTrue(result['notes']['results'])
 
+    def test_unregister_removes_missing_checkout_and_rejects_unknown(self):
+        second = self.base/'dead-worktree'; second.mkdir()
+        self.bind(second)
+        import shutil
+        shutil.rmtree(second)
+        removed = pr.unregister(second, vault=self.vault)
+        self.assertEqual(removed['removed']['checkout'], str(second))
+        self.assertEqual(pr.bindings(self.vault, pr.manifest(self.vault)), [])
+        with self.assertRaisesRegex(ValueError, 'checkout-not-registered'):
+            pr.unregister(second, vault=self.vault)
+
 
 if __name__ == '__main__': unittest.main()

@@ -142,6 +142,25 @@ class ProjectHealthTests(unittest.TestCase):
             row = self.collect_row()
         self.assertIsNone(row['lag_days'])
 
+    def test_newer_note_has_zero_lag_instead_of_abs_penalty(self):
+        import time
+        import score
+        now = time.time()
+        # Not bugün, HEAD ise 10 gün önce -> gecikme 0.0 olmalı
+        note = self.vault / '300-Projects' / 'probe.md'
+        note.write_text('---\nproject: probe\ncreated: 2026-12-02\nmodified: 2026-12-02\n---\nsave\n')
+        head_older = now - 10 * 86400
+        with patch.object(score, 'VAULT', self.vault), patch.object(
+                score, 'git_head_date', return_value=head_older):
+            row = self.collect_row()
+        self.assertEqual(row['lag_days'], 0.0)
+        # HEAD bugüne yakın, not 10 gün önce -> gecikme ~10 gün olmalı
+        note.write_text('---\nproject: probe\ncreated: 2026-11-20\nmodified: 2026-11-20\n---\nsave\n')
+        with patch.object(score, 'VAULT', self.vault), patch.object(
+                score, 'git_head_date', return_value=now):
+            row = self.collect_row()
+        self.assertGreater(row['lag_days'], 9.0)
+
 
 if __name__ == '__main__':
     unittest.main()

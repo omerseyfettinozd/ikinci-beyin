@@ -129,7 +129,7 @@ GENERATED_MAX_BYTES = 1024 * 1024
 STALE_DAYS = 14
 # Kapatilmis kayitlar bayatlik olcumunden muaftir: ADR ve kapanmis faz
 # raporlari yaslanmak zorundadir, guncellenmezler.
-CLOSED_STATUSES = {"accepted", "archived", "complete", "completed", "superseded"}
+CLOSED_STATUSES = {"accepted", "archived", "complete", "completed", "done", "superseded"}
 
 # Yapisal olarak tazelik beklemeyen notlar. Bunlar "bayat" sayilmakla
 # cezalandirilirsa olcum gercekten yaslanmis bir iddiayi gormez —
@@ -721,6 +721,7 @@ def metric_l1_freshness(vault: Path, now: float) -> tuple[float, str]:
     stale = 0
     closed = 0
     immutable = 0
+    evidence = 0
     held = 0
     for path in notes:
         if frontmatter_status(path) in CLOSED_STATUSES:
@@ -728,6 +729,9 @@ def metric_l1_freshness(vault: Path, now: float) -> tuple[float, str]:
             continue
         if is_immutable_note(path):
             immutable += 1
+            continue
+        if frontmatter_type(path) == "audit-evidence":
+            evidence += 1
             continue
         stamp = frontmatter_date(path) or path.stat().st_mtime
         if (now - stamp) / 86400.0 <= STALE_DAYS:
@@ -738,7 +742,9 @@ def metric_l1_freshness(vault: Path, now: float) -> tuple[float, str]:
         stale += 1
     return pct(stale, len(notes)), (
         f"{stale}/{len(notes)} not {STALE_DAYS}+ gun bayat"
-        f" ({closed} kapatilmis + {immutable} gunluk/sablon"
+        f" ({closed} kapatilmis"
+        + (f" + {evidence} kanit" if evidence else "")
+        + f" + {immutable} gunluk/sablon"
         + (f" + {held} park edilmis proje" if held else "") + " muaf)")
 
 
@@ -1035,12 +1041,7 @@ def metric_l6_finding_status(vault: Path, now: float) -> tuple[float, str]:
 
 
 def metric_l6_lag(vault: Path, now: float) -> tuple[float, str]:
-    """Not ile kod arasindaki mutlak gecikme (gun).
-
-    Isaret atilir: notlarin koddan yeni olmasi hata degil, tersi
-    belirsizliktir. Uretilen notlar cikarilir, aksi halde her
-    calistirmada metrik sunucuda kalir ve oynanabilir olur.
-    """
+    """Kodun nottan ileri gitme gecikmesi (gun); not yeniyse 0.0."""
     repo = PROJECTS / "Rowl-Engine"
     notes = [p for p in PROJECTS.glob("Rowl-Engine*.md")
              if not is_generated(p)[0]]
@@ -1050,7 +1051,7 @@ def metric_l6_lag(vault: Path, now: float) -> tuple[float, str]:
     head = git_head_date(repo)
     if not head:
         return 999.0, "repo HEAD okunamadi"
-    lag = abs((head - newest) / 86400.0)
+    lag = max(0.0, (head - newest) / 86400.0)
     return round(lag, 1), ("notlar kodla esit" if lag <= 1 else f"{lag} gun fark")
 
 

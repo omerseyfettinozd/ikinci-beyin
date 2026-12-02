@@ -269,6 +269,26 @@ class CodeGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'calls-only-must-be-boolean'):
             cg.query(self.bundle, 'save', calls_only='yes')
 
+    def test_svelte_supported_and_unindexed_in_root_import_placeholder_safe(self):
+        (self.root/'App.svelte').write_text('<script>\n  function mount() { return 1; }\n</script>\n')
+        files = cg.inventory(self.root)
+        self.assertIn('App.svelte', files)
+        raw = {
+            'nodes': [
+                {'id': 'a', 'label': 'save()', 'source_file': 'probe.py', 'source_location': 'L1'},
+                {'id': 'app', 'label': 'App.svelte', 'source_file': 'App.svelte', 'source_location': 'L1'},
+                {'id': 'css', 'label': './style.css', 'source_file': 'ui/style.css'},
+            ],
+            'edges': [{'source': 'a', 'target': 'css', 'source_file': 'probe.py', 'relation': 'imports_from'}],
+        }
+        validated = cg.validate_graph(cg.normalize_unresolved_imports(raw, files), files)
+        css_node = next(n for n in validated['nodes'] if n['id'] == 'css')
+        self.assertEqual(css_node['source_file'], '')
+        self.assertTrue(css_node['source_unresolved'])
+        escape = {'nodes': [{'id': 'esc', 'label': '../secret.css', 'source_file': '../secret.css'}], 'edges': []}
+        with self.assertRaisesRegex(ValueError, 'outside-snapshot'):
+            cg.validate_graph(cg.normalize_unresolved_imports(escape, files), files)
+
 
 if __name__=='__main__':
     unittest.main()

@@ -907,10 +907,24 @@ class FreshnessTests(unittest.TestCase):
             root = self._vault(folder, {
                 "ADR-1": "accepted", "ADR-2": "archived",
                 "FazRaporu": "complete", "Eski": "superseded",
+                "Tamamlanan": "done",
             })
             value, detail = score.metric_l1_freshness(root, time.time())
             self.assertEqual(value, 0.0, detail)
-            self.assertIn("4 kapatilmis + 0 gunluk/sablon muaf", detail)
+            self.assertIn("5 kapatilmis + 0 gunluk/sablon muaf", detail)
+
+    def test_audit_evidence_notes_are_exempt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            projects = root / "300-Projects"
+            projects.mkdir(parents=True)
+            (projects / "Kanit.md").write_text(
+                f"---\ntitle: Kanit\ncreated: {self.OLD}\nmodified: {self.OLD}\n"
+                "type: audit-evidence\ntags: [t]\n---\n\ngovde\n",
+                encoding="utf-8")
+            value, detail = score.metric_l1_freshness(root, time.time())
+            self.assertEqual(value, 0.0, detail)
+            self.assertIn("1 kanit", detail)
 
     def test_active_old_note_is_counted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1325,6 +1339,23 @@ class FrontmatterHelperEdgeTests(unittest.TestCase):
         self.assertFalse(score.is_intact('   '))
         self.assertTrue(score.matches_noise(''))
         self.assertTrue(score.matches_noise('   '))
+
+    def test_metric_l6_lag_newer_note_is_zero(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            projects = root / "300-Projects"
+            (projects / "Rowl-Engine").mkdir(parents=True)
+            note = projects / "Rowl-Engine.md"
+            note.write_text("# Rowl\n", encoding="utf-8")
+            now = time.time()
+            os.utime(note, (now, now))
+            with patch.object(score, "VAULT", root), patch.object(
+                    score, "PROJECTS", projects), patch.object(
+                    score, "git_head_date", return_value=now - 15 * 86400):
+                lag, detail = score.metric_l6_lag(root, now)
+            self.assertEqual(lag, 0.0)
+            self.assertEqual(detail, "notlar kodla esit")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ live in ignored state; a clone must register its own checkouts.
 from __future__ import annotations
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 
@@ -115,6 +116,22 @@ def register(project: str, checkout: Path, source_root: Path | None = None,
     return entry
 
 
+def unregister(checkout: Path, vault: Path = VAULT) -> dict:
+    """Explicitly remove a registered checkout binding (including dead paths)."""
+    projects = manifest(vault)
+    target = os.path.abspath(str(checkout.expanduser()))
+    path = state_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path_for(path).open('a+') as handle, exclusive(handle):
+        items = bindings(vault, projects)
+        kept = [i for i in items if i['checkout'] != target]
+        removed = [i for i in items if i['checkout'] == target]
+        if not removed:
+            raise ValueError('checkout-not-registered:' + target)
+        atomic_write(path, json.dumps({'version': 1, 'bindings': kept}, ensure_ascii=False, indent=2)+'\n')
+    return {'status': 'ready', 'removed': removed[0]}
+
+
 def resolve(project: str | None = None, root: Path | None = None, cwd: Path | None = None,
             vault: Path = VAULT) -> dict:
     projects = manifest(vault)
@@ -164,6 +181,8 @@ def main(argv=None) -> int:
     add.add_argument('--project', required=True)
     add.add_argument('--checkout', type=Path, required=True)
     add.add_argument('--source-root', type=Path)
+    remove = commands.add_parser('unregister')
+    remove.add_argument('--checkout', type=Path, required=True)
     commands.add_parser('list')
     route = commands.add_parser('resolve')
     route.add_argument('--project')
@@ -173,6 +192,8 @@ def main(argv=None) -> int:
     try:
         if args.command == 'register':
             result = register(args.project, args.checkout, args.source_root)
+        elif args.command == 'unregister':
+            result = unregister(args.checkout)
         elif args.command == 'list':
             projects = manifest(VAULT)
             result = {'projects': projects, 'bindings': bindings(VAULT, projects)}

@@ -185,7 +185,9 @@ def collect(vault: Path) -> dict:
                     # non-git tree (export/scratch) has no head to anchor notes
                     # against; it contributes no signal instead of vetoing the
                     # whole project's lag. Per-checkout rows stay separate.
-                    lags.append(abs(head-max(stamps))/86400)
+                    # Not koddan daha yeniyse gecikme 0.0 gundur; yalnizca kod nottan
+                    # ileri gittiginde gecikme artar.
+                    lags.append(max(0.0, head-max(stamps))/86400)
             roots.append({**binding, 'status': status, 'module_mention_percentage':module_ratio})
         linked = item.get('note_sources', {})
         findings = item.get('finding_paths')  # No schema means N/A, never 100%.

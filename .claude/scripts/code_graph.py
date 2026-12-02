@@ -138,6 +138,20 @@ def restore_sources(graph: dict, aliases: dict[str, str]) -> dict:
     return graph
 
 
+def normalize_unresolved_imports(graph: dict, files: dict) -> dict:
+    """Clear source_file on AST import placeholders for unindexed in-root assets."""
+    for node in graph.get('nodes', []):
+        if not isinstance(node, dict):
+            continue
+        source_file = node.get('source_file')
+        if (isinstance(source_file, str) and source_file and source_file not in files
+                and not node.get('source_location')):
+            rel = Path(source_file)
+            if not rel.is_absolute() and '..' not in rel.parts:
+                node['source_file'] = ''
+    return graph
+
+
 def validate_graph(graph: dict, files: dict) -> dict:
     """Only accept source-bound nodes/edges; preserve inferred confidence."""
     nodes = graph.get('nodes')
@@ -260,7 +274,7 @@ def build(project: str, root: Path, executable: Path | None = None,
             if proc.returncode:
                 raise ValueError('graphify-failed: ' + proc.stderr[-1500:])
             raw_graph = json.loads((work/'output/graphify-out/graph.json').read_text())
-            graph = validate_graph(restore_sources(raw_graph, aliases), files)
+            graph = validate_graph(normalize_unresolved_imports(restore_sources(raw_graph, aliases), files), files)
             if inventory(root) != files:
                 raise ValueError('source-changed-during-build')
             metadata = {
